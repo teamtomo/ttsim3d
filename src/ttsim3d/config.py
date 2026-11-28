@@ -30,10 +30,11 @@ class StructureConfig(BaseModelTeamTomo):
     path : Path
         PDB or mmCIF file.
     center : bool
-        Translate the atoms so their mean position is at the origin (the
-        volume center). Set to False for pre-aligned models.
+        Translate the atoms so the mean position of all atoms in the file,
+        hydrogens included, is at the origin (the volume center). Set to False
+        for pre-aligned models.
     remove_hydrogens : bool
-        Drop hydrogen atoms before simulating.
+        Drop hydrogen atoms (after centering) before simulating.
     b_factor_scale : float
         Multiplicative factor applied to every atomic B-factor.
     b_factor_offset : float

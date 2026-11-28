@@ -29,10 +29,11 @@ def load_structure(
     path : str | os.PathLike
         Path to a PDB or mmCIF file readable by ``mmdf``.
     center : bool
-        If True (default), translate the atoms so their mean position is at the
-        origin. Set to False to keep the coordinates of a pre-aligned model.
+        If True (default), translate the atoms so the mean position of all
+        atoms in the file, hydrogens included, is at the origin (as in ttsim3d
+        0.4). Set to False to keep the coordinates of a pre-aligned model.
     remove_hydrogens : bool
-        If True (default), drop hydrogen atoms.
+        If True (default), drop hydrogen atoms after centering.
     annotate_bonding : bool
         If True, annotate per-atom bonding environments and molecule types, as
         required by ``scattering_factors="peng_bonded"``. Annotation runs before
@@ -56,16 +57,18 @@ def load_structure(
     else:
         structure = AtomicStructure.from_dataframe(df, device=device)
 
+    # Center before removing hydrogens so the origin does not depend on
+    # remove_hydrogens and matches ttsim3d 0.4 for models with hydrogens.
+    if center and structure.num_atoms > 0:
+        positions = structure.positions_zyx
+        centered = positions - positions.mean(dim=-2, keepdim=True)
+        structure = structure.with_positions(centered)
+
     if remove_hydrogens:
         structure = _select_atoms(structure, structure.atomic_numbers != 1)
 
     if structure.num_atoms == 0:
         raise ValueError(f"No atoms left to simulate in structure {path}.")
-
-    if center:
-        positions = structure.positions_zyx
-        centered = positions - positions.mean(dim=-2, keepdim=True)
-        structure = structure.with_positions(centered)
 
     return structure
 

@@ -18,12 +18,30 @@ def test_keep_hydrogens(dipeptide_pdb):
 
 
 def test_centering(dipeptide_pdb, dipeptide_atoms):
-    centered = load_structure(dipeptide_pdb)
-    assert torch.allclose(centered.positions_zyx.mean(dim=0), torch.zeros(3), atol=1e-5)
+    with_hydrogens = load_structure(dipeptide_pdb, remove_hydrogens=False)
+    assert torch.allclose(
+        with_hydrogens.positions_zyx.mean(dim=0), torch.zeros(3), atol=1e-5
+    )
 
     raw = load_structure(dipeptide_pdb, center=False, remove_hydrogens=False)
     expected_zyx = torch.tensor([[z, y, x] for *_, x, y, z in dipeptide_atoms])
     assert torch.allclose(raw.positions_zyx, expected_zyx, atol=1e-3)
+
+
+def test_centering_uses_all_atoms_before_hydrogen_removal(
+    dipeptide_pdb, dipeptide_atoms
+):
+    # As in ttsim3d 0.4: the origin is the mean of every atom in the file, so
+    # it does not move when hydrogens are dropped.
+    all_zyx = torch.tensor([[z, y, x] for *_, x, y, z in dipeptide_atoms])
+    heavy = torch.tensor([atom[3] != "H" for atom in dipeptide_atoms])
+    expected = (all_zyx - all_zyx.mean(dim=0))[heavy]
+
+    centered = load_structure(dipeptide_pdb)
+    assert torch.allclose(centered.positions_zyx, expected, atol=1e-3)
+    assert not torch.allclose(
+        centered.positions_zyx.mean(dim=0), torch.zeros(3), atol=1e-2
+    )
 
 
 def test_fields_stay_aligned_after_hydrogen_removal(dipeptide_pdb):
