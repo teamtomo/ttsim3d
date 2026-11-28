@@ -168,7 +168,9 @@ def fourier_rescale_3d_force_size(
     rfft : bool
         Whether the input is a real-to-complex Fourier Transform.
     fftshift : bool
-        Whether the zero frequency is shifted to the center.
+        Whether the zero frequency is shifted to the center. For an rfft only
+        the first two dimensions are shifted; the last (half-length) dimension
+        always starts at the zero frequency.
 
     Returns
     -------
@@ -183,12 +185,11 @@ def fourier_rescale_3d_force_size(
         volume_shape[0] == volume_shape[1] == volume_shape[2]
     ), "Volume must be cubic."
 
-    # Step 1: Perform real-to-complex Fourier Transform (rfftn)
-    # and shift the zero frequency to the center
+    # Step 1: Shift the zero frequency to the center. The last dimension of an
+    # rfft only holds non-negative frequencies, so it is never shifted.
+    shift_dims = (-3, -2) if rfft else (-3, -2, -1)
     if not fftshift:
-        volume_fft = torch.fft.fftshift(
-            volume_fft, dim=(-3, -2, -1)
-        )  # Shift along first two dimensions only
+        volume_fft = torch.fft.fftshift(volume_fft, dim=shift_dims)
 
     # Calculate the dimensions of the rfftn output
     rfft_size_z, rfft_size_y, rfft_size_x = volume_fft.shape
@@ -204,15 +205,13 @@ def fourier_rescale_3d_force_size(
     crop_start_y = int(center_y - target_size // 2)
     crop_end_y = int(crop_start_y + target_size)
     crop_start_x = int(center_x - target_size // 2)
-    crop_end_x = int(
-        target_size // 2 + 1
-    )  # Crop from the high-frequency end only along the last dimension
+    # Keep the lowest target_size // 2 + 1 frequencies along the rfft dimension
+    crop_end_x = int(target_size // 2 + 1)
 
     # Step 2: Crop the Fourier-transformed volume
-    cropped_fft = torch.zeros_like(volume_fft)
     if rfft:
         cropped_fft = volume_fft[
-            crop_start_z:crop_end_z, crop_start_y:crop_end_y, -crop_end_x:
+            crop_start_z:crop_end_z, crop_start_y:crop_end_y, :crop_end_x
         ]
     else:
         crop_end_x = int(crop_start_x + target_size)
@@ -221,6 +220,6 @@ def fourier_rescale_3d_force_size(
         ]
 
     # Step 3: Inverse shift and apply the inverse rFFT to return to real space
-    cropped_fft_shifted_back = torch.fft.ifftshift(cropped_fft, dim=(-3, -2))
+    cropped_fft_shifted_back = torch.fft.ifftshift(cropped_fft, dim=shift_dims)
 
     return cropped_fft_shifted_back

@@ -101,6 +101,50 @@ class TestFourierRescale3dForceSize:
         # Shapes should differ (especially in the last dimension)
         assert result_rfft.shape != result_non_rfft.shape
 
+    @pytest.mark.parametrize("rfft", [True, False])
+    @pytest.mark.parametrize("fftshift", [True, False])
+    @pytest.mark.parametrize(
+        ("original_size", "target_size"),
+        [(16, 8), (24, 8), (32, 8), (27, 9), (36, 9), (30, 10)],
+    )
+    def test_crop_keeps_low_frequencies(
+        self, original_size, target_size, rfft, fftshift
+    ):
+        """A band-limited volume is resampled exactly onto the smaller grid."""
+        frequencies = (1, 2, 3)  # cycles per box, below target Nyquist
+
+        def plane_wave(size: int) -> torch.Tensor:
+            grid = torch.meshgrid(*[torch.arange(size)] * 3, indexing="ij")
+            phase = sum(k * g for k, g in zip(frequencies, grid)) / size
+            return torch.cos(2 * torch.pi * phase)
+
+        volume = plane_wave(original_size)
+        if rfft:
+            volume_fft = torch.fft.rfftn(volume)
+            shift_dims = (-3, -2)
+        else:
+            volume_fft = torch.fft.fftn(volume)
+            shift_dims = (-3, -2, -1)
+        if fftshift:
+            volume_fft = torch.fft.fftshift(volume_fft, dim=shift_dims)
+
+        cropped_fft = fourier_rescale_3d_force_size(
+            volume_fft,
+            (original_size,) * 3,
+            target_size,
+            rfft=rfft,
+            fftshift=fftshift,
+        )
+        target_shape = (target_size,) * 3
+        if rfft:
+            result = torch.fft.irfftn(cropped_fft, s=target_shape)
+        else:
+            result = torch.fft.ifftn(cropped_fft).real
+
+        # Fourier cropping preserves the sum, so values scale by the volume ratio
+        expected = plane_wave(target_size) * (original_size / target_size) ** 3
+        torch.testing.assert_close(result, expected, atol=1e-3, rtol=1e-4)
+
     def test_non_cubic_volume_raises_error(self):
         """Test that non-cubic volumes raise AssertionError."""
         volume_fft = torch.randn(10, 12, 10, dtype=torch.complex64)
