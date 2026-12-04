@@ -1,6 +1,4 @@
-"""Tests for the 'matched' dose filter and the ttsim3d-refilter program."""
-
-import json
+"""Tests for radial envelope files, the 'matched' dose filter and ttsim3d-refilter."""
 
 import mrcfile
 import numpy as np
@@ -9,9 +7,17 @@ import torch
 from click.testing import CliRunner
 from pydantic import ValidationError
 from src.programs.run_refilter import refilter_cli
+from src.programs.run_ttsim3d import run_simulation_cli
 from torch_fourier_filter.dose_weight import cumulative_dose_filter_3d
 
-from ttsim3d.envelope import apply_template_envelope, refilter_mrc
+from ttsim3d.envelope import (
+    RadialEnvelope,
+    apply_envelope,
+    envelope_grid_3d,
+    load_envelope,
+    refilter_mrc,
+    warn_if_below_nyquist,
+)
 from ttsim3d.models import Simulator, SimulatorConfig
 from ttsim3d.simulate3d import (
     _validate_dose_filter_inputs,
@@ -19,132 +25,295 @@ from ttsim3d.simulate3d import (
     simulate3d,
 )
 
-# TODO: drop the skip once torch-fourier-filter is pinned to the release that
-# contains teamtomo/teamtomo#203.
-fw = pytest.importorskip("torch_fourier_filter.frame_weights")
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
-SHAPE = (24, 24, 24)
-PIXEL = 0.5
+# A synthetic curve up to 0.5 1/A (Nyquist at 1 A voxels), unevenly sampled
+FREQUENCY = np.array([0.0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5])
+VALUES = np.exp(-10.0 * FREQUENCY**2) * (1 + 0.1 * np.sin(20 * FREQUENCY))
+SHAPE = (20, 22, 24)
 
 
-@pytest.fixture
-def table_json(tmp_path):
-    """A frame weight table over 0-40 e/A^2 that differs from the default curve."""
-    start = torch.arange(40, dtype=torch.float64)
-    table = fw.FrameWeightTable(
-        exposure_start=start,
-        exposure_end=start + 1,
-        bfactor=-8.0 * start,
-        log_scale=-0.01 * start,
-        source="estimated",
-    )
-    path = tmp_path / "frame_weights.json"
-    table.to_json(path)
+def _write_envelope(path, frequency=FREQUENCY, values=VALUES):
+    lines = [
+        "# A test envelope",
+        "# frames: none, it is synthetic",
+        "frequency,envelope",
+        *(f"{f:.17g},{v:.17g}" for f, v in zip(frequency, values)),
+    ]
+    path.write_text("\n".join(lines) + "\n")
     return path
 
 
 @pytest.fixture
-def envelope_json(tmp_path):
-    """A template envelope with a non-flat correction."""
-    start, end = fw.frame_exposures(25, 0.0, 1.0)
-    envelope = fw.TemplateEnvelope(
-        frame_weights=fw.default_frame_bfactors(start, end),
-        correction=fw.EnvelopeCorrection.uniform_knots(
-            log_values=[0.0, 0.1, -0.1, 0.2, -0.3]
+def envelope_csv(tmp_path):
+    return _write_envelope(tmp_path / "envelope.csv")
+
+
+@pytest.fixture
+def envelope():
+    return RadialEnvelope(FREQUENCY, VALUES)
+
+
+def _reference_grid(shape, pixel, rfft=True):
+    """The envelope at every voxel, from numpy's fftfreq and interp."""
+    kz = np.fft.fftfreq(shape[0], d=pixel)
+    ky = np.fft.fftfreq(shape[1], d=pixel)
+    kx = (np.fft.rfftfreq if rfft else np.fft.fftfreq)(shape[2], d=pixel)
+    k = np.sqrt(kz[:, None, None] ** 2 + ky[None, :, None] ** 2 + kx**2)
+    return torch.from_numpy(np.interp(k, FREQUENCY, VALUES)).float()
+
+
+def _filter_by_reference(volume, pixel):
+    shape = tuple(volume.shape)
+    return torch.fft.irfftn(
+        torch.fft.rfftn(volume) * _reference_grid(shape, pixel), s=shape
+    )
+
+
+######################
+### Reading a file ###
+######################
+
+
+def test_load_envelope_reads_file(tmp_path):
+    path = tmp_path / "env.csv"
+    path.write_text(
+        "# RIPPLE template envelope\n"
+        "# exposure 0-40 e/A^2\n"
+        "\n"
+        " frequency , envelope \n"
+        "0,1\n"
+        "0.1, 0.5\n"
+        "   # an indented comment\n"
+        "0.25,0.25\r\n"
+    )
+    loaded = load_envelope(path)
+    assert loaded.source == str(path)
+    assert loaded.frequency.dtype == torch.float64
+    torch.testing.assert_close(
+        loaded.frequency, torch.tensor([0.0, 0.1, 0.25], dtype=torch.float64)
+    )
+    torch.testing.assert_close(
+        loaded.envelope, torch.tensor([1.0, 0.5, 0.25], dtype=torch.float64)
+    )
+    assert loaded.max_frequency == pytest.approx(0.25)
+
+
+def test_load_envelope_round_trip(envelope_csv):
+    loaded = load_envelope(envelope_csv)
+    np.testing.assert_array_equal(loaded.frequency.numpy(), FREQUENCY)
+    np.testing.assert_array_equal(loaded.envelope.numpy(), VALUES)
+
+
+def test_load_envelope_value_at_zero_need_not_be_one(tmp_path):
+    path = _write_envelope(tmp_path / "env.csv", values=2.5 * VALUES)
+    assert float(load_envelope(path).envelope[0]) == pytest.approx(2.5)
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("", "no 'frequency,envelope' header"),
+        ("# only comments\n\n", "no 'frequency,envelope' header"),
+        ("0,1\n0.1,0.5\n", "line 1: expected the header 'frequency,envelope'"),
+        ("# c\nfreq,env\n0,1\n0.1,0.5\n", "line 2: expected the header"),
+        ("frequency,envelope,extra\n0,1,2\n", "line 1: expected the header"),
+        ("frequency,envelope\n0,1\n0.1\n", "line 3: expected two comma-separated"),
+        ("frequency,envelope\n0,1\n0.1,0.5,9\n", "line 3: expected two comma"),
+        ("frequency,envelope\n0,1\n0.1,abc\n", "line 3: could not read two numbers"),
+        ("frequency,envelope\n", "needs at least two samples; got 0"),
+        ("frequency,envelope\n0,1\n", "needs at least two samples; got 1"),
+        ("frequency,envelope\n0.01,1\n0.1,0.5\n", "line 2: the first frequency"),
+        (
+            "frequency,envelope\n0,1\n0.1,0.5\n0.1,0.4\n",
+            "line 4: frequencies must be strictly increasing",
         ),
+        (
+            "frequency,envelope\n0,1\n0.2,0.5\n# c\n0.1,0.4\n",
+            "line 5: frequencies must be strictly increasing",
+        ),
+        ("frequency,envelope\n0,1\n0.1,-0.5\n", "line 3: envelope values must be"),
+        ("frequency,envelope\n0,1\n0.1,nan\n", "line 3: envelope is nan"),
+        ("frequency,envelope\n0,1\ninf,0.5\n", "line 3: frequency is inf"),
+    ],
+)
+def test_load_envelope_rejects_bad_files(tmp_path, text, match):
+    path = tmp_path / "bad.csv"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=match) as err:
+        load_envelope(path)
+    assert str(path) in str(err.value)
+
+
+def test_load_envelope_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_envelope(tmp_path / "missing.csv")
+
+
+@pytest.mark.parametrize(
+    ("frequency", "values", "match"),
+    [
+        ([0.0, 0.1], [1.0, -1.0], "sample 1: envelope values must be non-negative"),
+        ([0.0, 0.1], [1.0], "2 frequencies but 1 envelope values"),
+        ([[0.0, 0.1]], [[1.0, 0.5]], "must be 1D"),
+        ([0.0, -0.1], [1.0, 0.5], "sample 1: frequencies must be strictly"),
+    ],
+)
+def test_radial_envelope_checks_samples(frequency, values, match):
+    with pytest.raises(ValueError, match=match):
+        RadialEnvelope(frequency, values)
+
+
+#####################
+### Interpolation ###
+#####################
+
+
+def test_interpolation_matches_np_interp(envelope):
+    k = torch.rand(1000, dtype=torch.float64) * 0.8  # past the last frequency too
+    k_before = k.clone()
+    expected = np.interp(k.numpy(), FREQUENCY, VALUES)
+
+    values = envelope(k)
+    assert values.dtype == torch.float64
+    np.testing.assert_allclose(values.numpy(), expected, rtol=0, atol=1e-12)
+    torch.testing.assert_close(k, k_before, rtol=0, atol=0)  # input untouched
+
+    values32 = envelope(k.float())
+    assert values32.dtype == torch.float32
+    np.testing.assert_allclose(values32.numpy(), expected, rtol=0, atol=1e-6)
+
+
+def test_interpolation_is_linear_and_holds_last_value(envelope):
+    at_samples = envelope(torch.from_numpy(FREQUENCY))
+    np.testing.assert_allclose(at_samples.numpy(), VALUES, rtol=0, atol=1e-12)
+
+    midpoints = torch.from_numpy((FREQUENCY[1:] + FREQUENCY[:-1]) / 2)
+    np.testing.assert_allclose(
+        envelope(midpoints).numpy(), (VALUES[1:] + VALUES[:-1]) / 2, atol=1e-12
     )
-    path = tmp_path / "template_envelope.json"
-    envelope.to_json(path)
-    return path
+
+    beyond = envelope(torch.tensor([0.5, 0.50001, 0.7, 10.0], dtype=torch.float64))
+    np.testing.assert_allclose(beyond.numpy(), VALUES[-1], rtol=0, atol=1e-12)
+
+    # Integer frequencies are evaluated in the default dtype
+    as_int = envelope(torch.tensor([0, 2]))
+    assert as_int.dtype == torch.get_default_dtype()
+    np.testing.assert_allclose(as_int.numpy(), [VALUES[0], VALUES[-1]], atol=1e-6)
 
 
-def _matched(dose_start, dose_end, **kwargs):
+####################
+### Fourier grid ###
+####################
+
+
+@pytest.mark.parametrize("shape", [SHAPE, (15, 17, 19)])
+@pytest.mark.parametrize("fftshift", [False, True])
+@pytest.mark.parametrize("rfft", [True, False])
+def test_envelope_grid_matches_reference(envelope, shape, rfft, fftshift):
+    pixel = 1.2
+    grid = envelope_grid_3d(envelope, shape, pixel, rfft=rfft, fftshift=fftshift)
+
+    expected = _reference_grid(shape, pixel, rfft=rfft)
+    if fftshift:
+        expected = torch.fft.fftshift(expected, dim=(0, 1) if rfft else (0, 1, 2))
+    last = shape[2] // 2 + 1 if rfft else shape[2]
+    assert grid.shape == (shape[0], shape[1], last)
+    assert grid.dtype == torch.float32
+    assert grid.device.type == "cpu"
+    torch.testing.assert_close(grid, expected, rtol=0, atol=1e-6)
+    if not fftshift:
+        assert grid[0, 0, 0] == pytest.approx(VALUES[0])
+
+
+def test_envelope_grid_holds_last_value_past_the_file(envelope):
+    pixel = 0.5  # Nyquist 1 1/A, twice the file's last frequency
+    grid = envelope_grid_3d(envelope, SHAPE, pixel, check_nyquist=False)
+    k = _radius(SHAPE, pixel)
+    assert (k > 0.5).any()
+    torch.testing.assert_close(
+        grid[k >= 0.5], torch.full_like(grid[k >= 0.5], VALUES[-1]), rtol=0, atol=1e-6
+    )
+
+
+def _radius(shape, pixel):
+    kz = torch.fft.fftfreq(shape[0], d=pixel)
+    ky = torch.fft.fftfreq(shape[1], d=pixel)
+    kx = torch.fft.rfftfreq(shape[2], d=pixel)
+    return (kz[:, None, None] ** 2 + ky[None, :, None] ** 2 + kx**2).sqrt()
+
+
+def test_nyquist_warning(envelope_csv):
+    envelope = load_envelope(envelope_csv)
+    pixel = 0.8  # Nyquist 0.625 1/A, past the file's 0.5 1/A
+    with pytest.warns(UserWarning, match="below the Nyquist frequency 0.625") as rec:
+        warn_if_below_nyquist(envelope, pixel)
+    assert str(envelope_csv) in str(rec[0].message)
+    with pytest.warns(UserWarning, match="below the Nyquist frequency"):
+        envelope_grid_3d(envelope, SHAPE, pixel)
+    with pytest.warns(UserWarning, match="below the Nyquist frequency"):
+        apply_envelope(torch.randn(SHAPE), envelope, pixel)
+
+
+def test_no_nyquist_warning_when_covered(tmp_path, envelope):
+    # (pytest turns any warning into an error)
+    warn_if_below_nyquist(envelope, 1.0)  # Nyquist exactly the last frequency
+    warn_if_below_nyquist(envelope, 2.0)
+    envelope_grid_3d(envelope, SHAPE, 0.25, check_nyquist=False)
+
+    # A last frequency written with a few digits still covers Nyquist
+    pixel = 1.06
+    rounded = round(0.5 / pixel, 6)
+    assert rounded < 0.5 / pixel
+    path = _write_envelope(
+        tmp_path / "rounded.csv", frequency=FREQUENCY * rounded / 0.5
+    )
+    warn_if_below_nyquist(load_envelope(path), pixel)
+
+
+#################################
+### The 'matched' dose filter ###
+#################################
+
+
+def _matched(envelope, shape=SHAPE, pixel=1.0, **kwargs):
     return calculate_simulation_dose_filter_3d(
-        shape=kwargs.pop("shape", SHAPE),
-        pixel_spacing=PIXEL,
-        dose_start=dose_start,
-        dose_end=dose_end,
+        shape=shape,
+        pixel_spacing=pixel,
+        dose_start=kwargs.pop("dose_start", 0.0),
+        dose_end=kwargs.pop("dose_end", 30.0),
         critical_bfactor=-1,
         modify_signal="matched",
+        envelope=envelope,
         **kwargs,
     )
 
 
-#########################
-### The matched filter ###
-#########################
-
-
-@pytest.mark.parametrize(
-    ("dose_start", "dose_end"), [(0.0, 30.0), (2.0, 37.5), (0.0, 0.4)]
-)
-@pytest.mark.parametrize("frame_weights", [None, "default"])
-def test_matched_default_equals_template_envelope_default(
-    dose_start, dose_end, frame_weights
-):
-    dose_filter = _matched(dose_start, dose_end, frame_weights=frame_weights)
-    expected = fw.TemplateEnvelope.default(dose_start, dose_end).grid(
-        SHAPE, PIXEL, rfft=True
+@pytest.mark.parametrize(("rfft", "fftshift"), [(True, False), (False, True)])
+def test_matched_dose_filter_is_the_envelope(envelope_csv, rfft, fftshift):
+    expected = envelope_grid_3d(
+        load_envelope(envelope_csv), SHAPE, 1.0, rfft=rfft, fftshift=fftshift
     )
-    assert dose_filter.shape == (24, 24, 13)
-    torch.testing.assert_close(dose_filter, expected, rtol=0, atol=0)
-    assert dose_filter[0, 0, 0] == pytest.approx(1.0)
-
-
-@pytest.mark.parametrize(("rfft", "fftshift"), [(False, True), (True, True)])
-def test_matched_grid_layout(rfft, fftshift):
-    shape = (20, 22, 24)
-    dose_filter = _matched(0.0, 30.0, shape=shape, rfft=rfft, fftshift=fftshift)
-    expected = fw.TemplateEnvelope.default(0.0, 30.0).grid(
-        shape, PIXEL, rfft=rfft, fftshift=fftshift
+    for source in (envelope_csv, str(envelope_csv), load_envelope(envelope_csv)):
+        torch.testing.assert_close(
+            _matched(source, rfft=rfft, fftshift=fftshift), expected, rtol=0, atol=0
+        )
+    # The dose range is not used
+    unused_doses = _matched(
+        envelope_csv, rfft=rfft, fftshift=fftshift, dose_start=5.0, dose_end=5.0
     )
-    torch.testing.assert_close(dose_filter, expected, rtol=0, atol=0)
+    torch.testing.assert_close(unused_doses, expected, rtol=0, atol=0)
 
 
-def test_matched_frame_weights_file(table_json):
-    dose_filter = _matched(0.0, 30.0, frame_weights=str(table_json))
-
-    # 30 frames of 1 e/A^2, written out independently of ttsim3d's helper
-    start = torch.arange(30, dtype=torch.float64)
-    table = fw.FrameWeightTable.from_json(table_json).resample(start, start + 1)
-    expected = fw.TemplateEnvelope(frame_weights=table).grid(SHAPE, PIXEL)
-    torch.testing.assert_close(dose_filter, expected, rtol=0, atol=0)
-
-    # ... and the file is really used
-    default = _matched(0.0, 30.0)
-    assert not torch.allclose(dose_filter, default, atol=1e-3)
+def test_matched_dose_filter_needs_an_envelope():
+    with pytest.raises(ValueError, match="Write one with RIPPLE"):
+        _matched(None)
 
 
-def test_matched_frame_weights_file_outside_table_warns(table_json):
-    with pytest.warns(UserWarning, match="runs past the frame weight table"):
-        _matched(0.0, 45.0, frame_weights=str(table_json))
-
-
-def test_matched_template_envelope_file(envelope_json, table_json):
-    expected = fw.TemplateEnvelope.from_json(envelope_json).grid(SHAPE, PIXEL)
-
-    # The envelope holds its own frames: the dose range is not used ...
-    torch.testing.assert_close(
-        _matched(0.0, 30.0, template_envelope=str(envelope_json)),
-        expected,
-        rtol=0,
-        atol=0,
-    )
-    torch.testing.assert_close(
-        _matched(5.0, 5.0, template_envelope=envelope_json), expected, rtol=0, atol=0
-    )
-    # ... and it takes precedence over frame weights.
-    torch.testing.assert_close(
-        _matched(0.0, 30.0, frame_weights=table_json, template_envelope=envelope_json),
-        expected,
-        rtol=0,
-        atol=0,
-    )
-
-
-def test_matched_needs_a_dose_range():
-    with pytest.raises(ValueError, match="dose_end > dose_start"):
-        _matched(10.0, 10.0)
+def test_matched_dose_filter_does_not_warn_on_an_upsampled_grid(envelope):
+    # The simulation evaluates it on a finer grid than the output, whose
+    # Nyquist is past the envelope's last frequency
+    _matched(envelope, shape=(40, 40, 40), pixel=0.25)
 
 
 @pytest.mark.parametrize("modify_signal", ["None", "sqrt", "rel_diff"])
@@ -152,7 +321,7 @@ def test_matched_needs_a_dose_range():
 def test_grant_grigorieff_modes_unchanged(modify_signal, critical_bfactor):
     dose_filter = calculate_simulation_dose_filter_3d(
         shape=SHAPE,
-        pixel_spacing=PIXEL,
+        pixel_spacing=0.5,
         dose_start=0.0,
         dose_end=30.0,
         critical_bfactor=critical_bfactor,
@@ -160,7 +329,7 @@ def test_grant_grigorieff_modes_unchanged(modify_signal, critical_bfactor):
     )
     gg = cumulative_dose_filter_3d(
         volume_shape=SHAPE,
-        pixel_size=PIXEL,
+        pixel_size=0.5,
         start_exposure=0.0,
         end_exposure=30.0,
         crit_exposure_bfactor=critical_bfactor,
@@ -175,13 +344,22 @@ def test_grant_grigorieff_modes_unchanged(modify_signal, critical_bfactor):
     torch.testing.assert_close(dose_filter, expected, rtol=0, atol=0)
 
 
-def test_validate_dose_filter_inputs_matched():
-    _validate_dose_filter_inputs("matched", -1)
-    _validate_dose_filter_inputs("matched", -1, "default", None)
+def test_validate_dose_filter_inputs_matched(envelope):
+    _validate_dose_filter_inputs("matched", -1, envelope)
+    _validate_dose_filter_inputs("matched", -1, "envelope.csv")
+    # without dose weighting, nothing is applied and nothing is needed
+    _validate_dose_filter_inputs("matched", -1, None, apply_dose_weighting=False)
+    with pytest.raises(ValueError, match="needs a radial envelope file"):
+        _validate_dose_filter_inputs("matched", -1)
     with pytest.raises(ValueError, match="only used by the 'matched'"):
-        _validate_dose_filter_inputs("None", -1, "default", None)
+        _validate_dose_filter_inputs("None", -1, envelope)
     with pytest.raises(ValueError, match="only used by the 'matched'"):
-        _validate_dose_filter_inputs("sqrt", -1, None, "envelope.json")
+        _validate_dose_filter_inputs("sqrt", -1, "envelope.csv")
+
+
+##################
+### Simulation ###
+##################
 
 
 def _toy_atoms():
@@ -192,38 +370,61 @@ def _toy_atoms():
     return positions, ids, b_factors
 
 
-@pytest.mark.parametrize("voltage", [200.0, 300.0])
-def test_simulate3d_matched_equals_refilter(voltage):
-    """'matched' in the simulation equals the envelope applied afterwards.
-
-    With upsampling 1 the dose filter is applied on the final grid, so a matched
-    simulation is an unweighted one times the envelope. The same envelope at both
-    voltages: exposures are physical, with no 200 kV factor.
-    """
+def _toy_kwargs(**overrides):
     positions, ids, b_factors = _toy_atoms()
     kwargs = {
         "atom_positions_zyx": positions,
         "atom_ids": ids,
         "atom_b_factors": b_factors,
-        "beam_energy_kev": voltage,
+        "beam_energy_kev": 300.0,
         "sim_pixel_spacing": 1.0,
         "sim_volume_shape": (20, 20, 20),
         "requested_upsampling": 1,
-        "dose_start": 0.0,
-        "dose_end": 25.0,
         "apply_dqe": False,
         "device": "cpu",
     }
+    kwargs.update(overrides)
+    return kwargs
+
+
+@pytest.mark.parametrize("upsampling", [1, 2])
+def test_simulate3d_matched_equals_refilter(envelope_csv, upsampling):
+    """'matched' in the simulation equals the envelope applied afterwards.
+
+    The envelope is radial in 1/A, so applying it on the upsampled grid before the
+    Fourier crop is the same as applying it to the output. With upsampling the
+    upsampled grid's Nyquist is past the file's last frequency, which must not warn:
+    the check is against the output voxel size.
+    """
+    kwargs = _toy_kwargs(requested_upsampling=upsampling)
     plain = simulate3d(apply_dose_weighting=False, **kwargs)
     matched = simulate3d(
-        apply_dose_weighting=True, dose_filter_modify_signal="matched", **kwargs
+        apply_dose_weighting=True,
+        dose_filter_modify_signal="matched",
+        dose_filter_envelope=envelope_csv,
+        **kwargs,
     )
-    envelope = fw.TemplateEnvelope.default(0.0, 25.0)
-    expected = torch.fft.irfftn(
-        torch.fft.rfftn(plain) * envelope.grid((20, 20, 20), 1.0), s=(20, 20, 20)
-    )
+    assert plain.abs().max() > 1e-3  # the toy atoms were simulated
+    expected = apply_envelope(plain, load_envelope(envelope_csv), 1.0)
     torch.testing.assert_close(matched, expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(
+        matched, _filter_by_reference(plain, 1.0), rtol=1e-4, atol=1e-5
+    )
     assert not torch.allclose(matched, plain, atol=1e-4)
+
+
+def test_simulate3d_matched_needs_an_envelope():
+    with pytest.raises(ValueError, match="needs a radial envelope file"):
+        simulate3d(dose_filter_modify_signal="matched", **_toy_kwargs())
+
+
+def test_simulate3d_warns_below_output_nyquist(envelope):
+    with pytest.warns(UserWarning, match="below the Nyquist frequency 0.625"):
+        simulate3d(
+            dose_filter_modify_signal="matched",
+            dose_filter_envelope=envelope,
+            **_toy_kwargs(sim_pixel_spacing=0.8),
+        )
 
 
 def _write_toy_pdb(path):
@@ -238,59 +439,104 @@ def _write_toy_pdb(path):
     return path
 
 
-def test_simulator_passes_matched_inputs(tmp_path, envelope_json):
-    pdb = _write_toy_pdb(tmp_path / "toy.pdb")
-    common = {"apply_dqe": False, "upsampling": 1, "store_volume": False}
-    sim_kwargs = {"pdb_filepath": pdb, "pixel_spacing": 1.0, "volume_shape": (20,) * 3}
-
-    plain = Simulator(
-        simulator_config=SimulatorConfig(apply_dose_weighting=False, **common),
-        **sim_kwargs,
-    ).run()
-    matched = Simulator(
+def _simulate_toy(pdb, **config):
+    return Simulator(
         simulator_config=SimulatorConfig(
-            dose_filter_modify_signal="matched",
-            template_envelope=str(envelope_json),
-            **common,
+            apply_dqe=False, upsampling=1, store_volume=False, **config
         ),
-        **sim_kwargs,
+        pdb_filepath=pdb,
+        pixel_spacing=1.0,
+        volume_shape=(20, 20, 20),
     ).run()
 
-    assert plain.abs().max() > 1e-3  # the toy atoms were simulated
 
-    envelope = fw.TemplateEnvelope.from_json(envelope_json)
+def test_simulator_matched(tmp_path, envelope_csv):
+    pdb = _write_toy_pdb(tmp_path / "toy.pdb")
+    plain = _simulate_toy(pdb, apply_dose_weighting=False)
+    matched = _simulate_toy(
+        pdb, dose_filter_modify_signal="matched", envelope_filepath=str(envelope_csv)
+    )
+    assert plain.abs().max() > 1e-3
     torch.testing.assert_close(
-        matched, apply_template_envelope(plain, envelope, 1.0), rtol=1e-5, atol=1e-6
+        matched, _filter_by_reference(plain, 1.0), rtol=1e-4, atol=1e-5
     )
 
 
-##################
+def test_ttsim3d_cli_matched(tmp_path, envelope_csv):
+    pdb = _write_toy_pdb(tmp_path / "toy.pdb")
+    out = tmp_path / "matched.mrc"
+    result = CliRunner().invoke(
+        run_simulation_cli,
+        [
+            "--pdb-filepath", str(pdb),
+            "--mrc-filepath", str(out),
+            "--pixel-spacing", "1.0",
+            "--volume-shape", "20", "20", "20",
+            "--upsampling", "1",
+            "--dose-filter-modify-signal", "matched",
+            "--envelope-filepath", str(envelope_csv),
+        ],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+
+    plain = _simulate_toy(pdb, apply_dose_weighting=False)
+    torch.testing.assert_close(
+        _read_mrc(out)[0], _filter_by_reference(plain, 1.0), rtol=1e-4, atol=1e-5
+    )
+
+
+def test_ttsim3d_cli_matched_needs_an_envelope(tmp_path):
+    args = [
+        "--pdb-filepath", str(tmp_path / "toy.pdb"),
+        "--mrc-filepath", str(tmp_path / "out.mrc"),
+        "--dose-filter-modify-signal", "matched",
+    ]  # fmt: skip
+    result = CliRunner().invoke(run_simulation_cli, args)
+    assert isinstance(result.exception, ValidationError)
+    assert "RIPPLE" in str(result.exception)
+
+    missing = ["--envelope-filepath", str(tmp_path / "missing.csv")]
+    result = CliRunner().invoke(run_simulation_cli, args + missing)
+    assert result.exit_code == 2, result.output
+
+
+@needs_cuda
+def test_simulate3d_matched_cuda(envelope_csv):
+    kwargs = _toy_kwargs()
+    del kwargs["device"]
+    outputs = {
+        device: simulate3d(
+            dose_filter_modify_signal="matched",
+            dose_filter_envelope=envelope_csv,
+            device=device,
+            **kwargs,
+        )
+        for device in ("cpu", "cuda:0")
+    }
+    assert outputs["cuda:0"].device.type == "cuda"
+    torch.testing.assert_close(
+        outputs["cuda:0"].cpu(), outputs["cpu"], rtol=1e-4, atol=1e-5
+    )
+
+
+###################
 ### Refiltering ###
-##################
+###################
 
 
-def test_apply_template_envelope_matches_direct_multiply():
+def test_apply_envelope_matches_reference(envelope):
     torch.manual_seed(1)
-    shape = (20, 22, 24)
-    volume = torch.randn(shape)
-    envelope = fw.TemplateEnvelope.default(0.0, 40.0)
-
-    filtered = apply_template_envelope(volume, envelope, 1.2)
-
-    direct = torch.fft.irfftn(
-        torch.fft.rfftn(volume) * envelope.grid(shape, 1.2, rfft=True), s=shape
+    volume = torch.randn(SHAPE)
+    filtered = apply_envelope(volume, envelope, 1.2)
+    assert filtered.shape == volume.shape
+    torch.testing.assert_close(
+        filtered, _filter_by_reference(volume, 1.2), rtol=1e-5, atol=1e-5
     )
-    torch.testing.assert_close(filtered, direct, rtol=0, atol=0)
 
-    # An independent grid, as in a hand-written refilter: |k| in 1/A from
-    # fftfreq / rfftfreq, with the envelope evaluated at every voxel
-    k = (
-        torch.fft.fftfreq(shape[0])[:, None, None] ** 2
-        + torch.fft.fftfreq(shape[1])[None, :, None] ** 2
-        + torch.fft.rfftfreq(shape[2])[None, None, :] ** 2
-    ).sqrt() / 1.2
-    by_voxel = torch.fft.irfftn(torch.fft.rfftn(volume) * envelope(k), s=shape)
-    torch.testing.assert_close(filtered, by_voxel, rtol=1e-4, atol=1e-4)
+
+def test_apply_envelope_needs_a_volume(envelope):
+    with pytest.raises(ValueError, match="Expected a 3D volume"):
+        apply_envelope(torch.randn(8, 8), envelope, 1.0)
 
 
 def _write_toy_mrc(path, voxel_size=1.5, shape=(16, 18, 20)):
@@ -303,80 +549,69 @@ def _write_toy_mrc(path, voxel_size=1.5, shape=(16, 18, 20)):
     return torch.from_numpy(data)
 
 
-def _direct(volume, envelope, pixel):
-    shape = tuple(volume.shape)
-    return torch.fft.irfftn(
-        torch.fft.rfftn(volume) * envelope.grid(shape, pixel), s=shape
-    )
-
-
 def _read_mrc(path):
     with mrcfile.open(path) as mrc:
         return torch.from_numpy(mrc.data.copy()), float(mrc.voxel_size.x)
 
 
-def test_refilter_cli_frame_weights(tmp_path):
-    volume = _write_toy_mrc(tmp_path / "in.mrc")
+def test_refilter_cli(tmp_path, envelope_csv):
+    volume = _write_toy_mrc(tmp_path / "in.mrc", voxel_size=1.5)
     out = tmp_path / "out.mrc"
     result = CliRunner().invoke(
         refilter_cli,
         [
             "--input-mrc", str(tmp_path / "in.mrc"),
             "--output-mrc", str(out),
-            "--frame-weights", "default",
-            "--dose-start", "0",
-            "--dose-end", "20",
+            "--envelope-filepath", str(envelope_csv),
         ],
     )  # fmt: skip
     assert result.exit_code == 0, result.output
 
     filtered, voxel_size = _read_mrc(out)
     assert voxel_size == pytest.approx(1.5)
-    expected = _direct(volume, fw.TemplateEnvelope.default(0.0, 20.0), 1.5)
-    torch.testing.assert_close(filtered, expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(
+        filtered, _filter_by_reference(volume, 1.5), rtol=1e-5, atol=1e-5
+    )
 
 
-def test_refilter_cli_template_envelope(tmp_path, envelope_json):
-    volume = _write_toy_mrc(tmp_path / "in.mrc", voxel_size=0.95)
-    out = tmp_path / "out.mrc"
-    result = CliRunner().invoke(
-        refilter_cli,
-        [
-            "--input-mrc", str(tmp_path / "in.mrc"),
-            "--output-mrc", str(out),
-            "--template-envelope", str(envelope_json),
-        ],
-    )  # fmt: skip
-    assert result.exit_code == 0, result.output
-
-    filtered, voxel_size = _read_mrc(out)
-    assert voxel_size == pytest.approx(0.95)
-    expected = _direct(volume, fw.TemplateEnvelope.from_json(envelope_json), 0.95)
-    torch.testing.assert_close(filtered, expected, rtol=1e-5, atol=1e-6)
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        ["--frame-weights", "default"],  # both sources
-        ["--dose-end", "40"],  # a dose range the envelope does not use
-        ["--frame-weights", "Default"],
-    ],
-)
-def test_refilter_cli_rejects_bad_combinations(tmp_path, envelope_json, extra):
+@pytest.mark.parametrize("problem", ["bad header", "missing file", "no envelope"])
+def test_refilter_cli_rejects_bad_envelopes(tmp_path, problem):
     _write_toy_mrc(tmp_path / "in.mrc")
-    args = ["--input-mrc", str(tmp_path / "in.mrc"), "--output-mrc", "x.mrc"]
-    if extra[1] != "Default":
-        args += ["--template-envelope", str(envelope_json)]
-    result = CliRunner().invoke(refilter_cli, args + extra)
+    out = tmp_path / "out.mrc"
+    args = ["--input-mrc", str(tmp_path / "in.mrc"), "--output-mrc", str(out)]
+    if problem == "bad header":
+        bad = tmp_path / "bad.csv"
+        bad.write_text("k,value\n0,1\n0.5,0.5\n")
+        args += ["--envelope-filepath", str(bad)]
+    elif problem == "missing file":
+        args += ["--envelope-filepath", str(tmp_path / "missing.csv")]
+
+    result = CliRunner().invoke(refilter_cli, args)
     assert result.exit_code == 2, result.output
-    assert not (tmp_path / "x.mrc").exists()
+    assert "--envelope-filepath" in result.output
+    if problem == "bad header":
+        assert "expected the header" in result.output
+    assert not out.exists()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_refilter_mrc_voxel_size(tmp_path, envelope_csv):
+    volume = _write_toy_mrc(tmp_path / "in.mrc", voxel_size=None)
+    with pytest.raises(ValueError, match="no voxel size"):
+        refilter_mrc(tmp_path / "in.mrc", tmp_path / "out.mrc", envelope_csv)
+
+    filtered = refilter_mrc(
+        tmp_path / "in.mrc", tmp_path / "out.mrc", envelope_csv, pixel_spacing=2.0
+    )
+    torch.testing.assert_close(
+        filtered, _filter_by_reference(volume, 2.0), rtol=1e-5, atol=1e-5
+    )
+    assert _read_mrc(tmp_path / "out.mrc")[1] == pytest.approx(2.0)
+
+
+@needs_cuda
 @pytest.mark.parametrize("device", ["cuda:0", "cuda", "0"])
-def test_refilter_cli_cuda_matches_cpu(tmp_path, envelope_json, device):
-    _write_toy_mrc(tmp_path / "in.mrc", voxel_size=0.95)
+def test_refilter_cli_cuda_matches_cpu(tmp_path, envelope_csv, device):
+    _write_toy_mrc(tmp_path / "in.mrc", voxel_size=1.5)
     outputs = {}
     for dev in ("cpu", device):
         out = tmp_path / f"out_{dev.replace(':', '')}.mrc"
@@ -385,7 +620,7 @@ def test_refilter_cli_cuda_matches_cpu(tmp_path, envelope_json, device):
             [
                 "--input-mrc", str(tmp_path / "in.mrc"),
                 "--output-mrc", str(out),
-                "--template-envelope", str(envelope_json),
+                "--envelope-filepath", str(envelope_csv),
                 "--device", dev,
             ],
         )  # fmt: skip
@@ -394,104 +629,74 @@ def test_refilter_cli_cuda_matches_cpu(tmp_path, envelope_json, device):
     torch.testing.assert_close(outputs[device], outputs["cpu"], rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_apply_template_envelope_cuda(envelope_json):
-    envelope = fw.TemplateEnvelope.from_json(envelope_json)
+@needs_cuda
+def test_envelope_grid_and_apply_on_cuda(envelope):
+    grid = envelope_grid_3d(envelope, SHAPE, 1.0, device="cuda")
+    assert grid.device.type == "cuda"
+    torch.testing.assert_close(
+        grid.cpu(), envelope_grid_3d(envelope, SHAPE, 1.0), rtol=1e-6, atol=1e-6
+    )
+
     volume = torch.randn(SHAPE)
-    on_gpu = apply_template_envelope(volume.cuda(), envelope, PIXEL)
+    on_gpu = apply_envelope(volume.cuda(), envelope, 1.0)
     assert on_gpu.device.type == "cuda"
     torch.testing.assert_close(
-        on_gpu.cpu(), apply_template_envelope(volume, envelope, PIXEL),
-        rtol=1e-4, atol=1e-5,
-    )  # fmt: skip
-
-
-def test_refilter_mrc_voxel_size(tmp_path):
-    volume = _write_toy_mrc(tmp_path / "in.mrc", voxel_size=None)
-    envelope = fw.TemplateEnvelope.default(0.0, 30.0)
-    with pytest.raises(ValueError, match="no voxel size"):
-        refilter_mrc(tmp_path / "in.mrc", tmp_path / "out.mrc", envelope)
-
-    filtered = refilter_mrc(
-        tmp_path / "in.mrc", tmp_path / "out.mrc", envelope, pixel_spacing=2.0
+        on_gpu.cpu(), apply_envelope(volume, envelope, 1.0), rtol=1e-4, atol=1e-5
     )
-    torch.testing.assert_close(filtered, _direct(volume, envelope, 2.0))
-    assert _read_mrc(tmp_path / "out.mrc")[1] == pytest.approx(2.0)
 
 
-######################
+#####################
 ### Config checks ###
-######################
+#####################
 
 
-@pytest.mark.parametrize("frame_weights", [None, "default", "table"])
-def test_config_matched_valid(frame_weights, table_json):
-    if frame_weights == "table":
-        frame_weights = str(table_json)
+def test_config_matched_valid(tmp_path, envelope_csv):
     config = SimulatorConfig(
-        dose_filter_modify_signal="matched", frame_weights=frame_weights
+        dose_filter_modify_signal="matched", envelope_filepath=str(envelope_csv)
     )
-    assert config.frame_weights == frame_weights
+    assert config.envelope_filepath == str(envelope_csv)
 
-
-def test_config_matched_template_envelope_valid(envelope_json):
-    # the dose range is not used with a template envelope
-    config = SimulatorConfig(
-        dose_filter_modify_signal="matched",
-        template_envelope=str(envelope_json),
-        dose_start=0.0,
-        dose_end=0.0,
-    )
-    assert config.template_envelope == str(envelope_json)
-
-
-def test_config_yaml_round_trip(tmp_path, table_json):
-    config = SimulatorConfig(
-        dose_filter_modify_signal="matched", frame_weights=str(table_json)
-    )
     config.to_yaml(tmp_path / "config.yaml")
     assert SimulatorConfig.from_yaml(tmp_path / "config.yaml") == config
+
+
+def test_config_matched_without_dose_weighting_needs_no_envelope():
+    SimulatorConfig(dose_filter_modify_signal="matched", apply_dose_weighting=False)
 
 
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        # frame weights and envelopes only go with 'matched'
+        # 'matched' needs an envelope file ...
+        ({}, "needs a radial envelope file.*RIPPLE.*Set envelope_filepath"),
+        # ... and only 'matched' takes one
         (
-            {"dose_filter_modify_signal": "None", "frame_weights": "default"},
+            {"dose_filter_modify_signal": "None", "envelope_filepath": "ENV"},
             "only used with dose_filter_modify_signal='matched'",
         ),
         (
-            {"dose_filter_modify_signal": "rel_diff", "template_envelope": "ENV"},
+            {"dose_filter_modify_signal": "rel_diff", "envelope_filepath": "ENV"},
             "only used with dose_filter_modify_signal='matched'",
         ),
-        # one source for the envelope
-        ({"frame_weights": "TABLE", "template_envelope": "ENV"}, "not both"),
-        # files must exist and parse
-        ({"frame_weights": "Default"}, "Invalid frame weights"),
-        ({"frame_weights": "MISSING"}, "Invalid frame weights"),
-        ({"template_envelope": "MISSING"}, "Invalid template envelope"),
-        ({"frame_weights": "BAD"}, "has no 'exposure_start' field"),
-        ({"template_envelope": "BAD"}, "has no 'frame_weights' field"),
+        # the file must exist and parse
+        ({"envelope_filepath": "MISSING"}, "Invalid envelope file"),
+        ({"envelope_filepath": "BAD"}, "Invalid envelope file: .*expected the header"),
         # an envelope file that would not be applied
         (
-            {"frame_weights": "default", "apply_dose_weighting": False},
-            "need apply_dose_weighting=True",
+            {"envelope_filepath": "ENV", "apply_dose_weighting": False},
+            "needs apply_dose_weighting=True",
         ),
         # the G&G critical exposure is not used by 'matched'
-        ({"crit_exposure_bfactor": 30.0}, "leave it at -1"),
-        # a dose range is needed without a template envelope
-        ({"dose_start": 10.0, "dose_end": 10.0}, "dose_end > dose_start"),
+        ({"envelope_filepath": "ENV", "crit_exposure_bfactor": 30.0}, "at -1"),
     ],
 )
-def test_config_matched_invalid(tmp_path, table_json, envelope_json, kwargs, match):
-    bad_json = tmp_path / "bad.json"
-    bad_json.write_text(json.dumps({"schema": "nothing useful"}))
+def test_config_matched_invalid(tmp_path, envelope_csv, kwargs, match):
+    bad = tmp_path / "bad.csv"
+    bad.write_text("frequency;envelope\n0;1\n")
     files = {
-        "TABLE": str(table_json),
-        "ENV": str(envelope_json),
-        "MISSING": str(tmp_path / "missing.json"),
-        "BAD": str(bad_json),
+        "ENV": str(envelope_csv),
+        "MISSING": str(tmp_path / "missing.csv"),
+        "BAD": str(bad),
     }
     kwargs = {
         "dose_filter_modify_signal": "matched",

@@ -4,8 +4,8 @@
 
 ### Added
 
-- `"matched"` option for `dose_filter_modify_signal`: the template takes the matched signal envelope of a sum made with per-frame B-factor weights (from `torch_fourier_filter.frame_weights`), set by the new `SimulatorConfig` fields `frame_weights` and `template_envelope` and the matching `ttsim3d-cli` options.
-- `ttsim3d-refilter` program and `ttsim3d.envelope` module to apply such an envelope to a map simulated without dose weighting.
+- `"matched"` option for `dose_filter_modify_signal`: instead of the Grant & Grigorieff filter, the template takes a radial envelope read from a file, set by the new `SimulatorConfig` field `envelope_filepath` and the `ttsim3d-cli` option `--envelope-filepath`. The file is CSV with `#` comment lines and the header `frequency,envelope` (frequency in 1/A, strictly increasing from 0; non-negative envelope), evaluated by linear interpolation at each voxel's spatial frequency. RIPPLE writes the matched template envelope of a frame-weighted sum in this format, but any radial curve works.
+- `ttsim3d-refilter` program and `ttsim3d.envelope` module to read such a file and apply it to a map simulated without dose weighting.
 
 ## [v0.4.0] -- 17 June 2025
 

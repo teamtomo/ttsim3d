@@ -16,7 +16,7 @@ from pydantic.json_schema import SkipJsonSchema
 from teamtomo_basemodel import BaseModelTeamTomo
 from torch_fourier_filter.mtf import read_mtf
 
-from ttsim3d.envelope import DEFAULT_FRAME_WEIGHTS, load_template_envelope
+from ttsim3d.envelope import MISSING_ENVELOPE_MESSAGE, load_envelope
 from ttsim3d.mrc_handler import tensor_to_mrc
 from ttsim3d.pdb_handler import load_model, remove_hydrogens
 from ttsim3d.simulate3d import ALLOWED_DOSE_FILTER_MODIFICATIONS, simulate3d
@@ -74,23 +74,18 @@ class SimulatorConfig(BaseModelTeamTomo):
         - 'None': No modification
         - 'sqrt': x' = sqrt(x)
         - 'rel_diff': x' = 1 - (1 - x) / (1 - x)
-        - 'matched': Replace the Grant and Grigorieff filter by the matched
-          envelope of a sum made with per-frame B-factor weights, from
-          `frame_weights` or `template_envelope`. Exposures are physical (no
-          voltage factor).
+        - 'matched': Replace the Grant and Grigorieff filter by the radial
+          envelope read from `envelope_filepath`. `dose_start` and `dose_end`
+          are not used.
     dose_start : float
         The starting dose in e/A^2. The default is 0.0 e/A^2.
     dose_end : float
         The ending dose in e/A^2. The default is 30.0 e/A^2.
-    frame_weights : str | None
-        'matched' only: "default" for the default per-frame B-factor curve, or the
-        path to a frame weight table JSON (e.g. refit for a dataset), both over
-        frames of 1 e/A^2 covering [dose_start, dose_end]. None (the default) is
-        the default curve.
-    template_envelope : str | None
-        'matched' only: the path to a template envelope JSON, holding the frame
-        weights and an optional smooth correction. Replaces `frame_weights` and
-        the dose range; set one or the other.
+    envelope_filepath : str | None
+        'matched' only, and required there: the path to a radial envelope file,
+        a CSV with the header 'frequency,envelope' (frequency in 1/A), such as
+        the template envelope RIPPLE writes for a frame-weighted sum. See
+        `ttsim3d.envelope.load_envelope`.
     apply_dqe : bool
         If True, apply a DQE filter to the simulation.
     mtf_reference : str
@@ -122,8 +117,7 @@ class SimulatorConfig(BaseModelTeamTomo):
     dose_filter_modify_signal: Literal["None", "sqrt", "rel_diff", "matched"] = "None"
     dose_start: Annotated[float, Field(ge=0.0)] = 0.0
     dose_end: Annotated[float, Field(ge=0.0)] = 30.0
-    frame_weights: Optional[str] = None
-    template_envelope: Optional[str] = None
+    envelope_filepath: Optional[str] = None
     apply_dqe: bool = True
     mtf_reference: str = "k2_300kv"
     upsampling: int = -1
@@ -139,77 +133,51 @@ class SimulatorConfig(BaseModelTeamTomo):
             raise ValueError(e)
         return v
 
-    @field_validator("frame_weights")
+    @field_validator("envelope_filepath")  # type: ignore[misc]
     @classmethod
-    def validate_frame_weights(cls, v: Optional[str]) -> Optional[str]:
-        """Validate model input `frame_weights`."""
-        if v is None or v == DEFAULT_FRAME_WEIGHTS:
-            return v
-        if not os.path.isfile(v):
-            raise ValueError(
-                f"Invalid frame weights: {v}. Use '{DEFAULT_FRAME_WEIGHTS}' or the "
-                "path to a frame weight table JSON file."
-            )
-        return v
-
-    @field_validator("template_envelope")
-    @classmethod
-    def validate_template_envelope(cls, v: Optional[str]) -> Optional[str]:
-        """Validate model input `template_envelope`."""
+    def validate_envelope_filepath(cls, v: Optional[str]) -> Optional[str]:
+        """Validate model input `envelope_filepath`."""
         if v is not None and not os.path.isfile(v):
             raise ValueError(
-                f"Invalid template envelope: {v}. Please provide the path to a "
-                "template envelope JSON file."
+                f"Invalid envelope file: {v}. Please provide the path to a radial "
+                "envelope file."
             )
         return v
 
-    @model_validator(mode="after")
+    @model_validator(mode="after")  # type: ignore[misc]
     def validate_matched_dose_filter(self) -> "SimulatorConfig":
         """Validate the inputs of the 'matched' dose filter together."""
-        envelope_inputs = (
-            self.frame_weights is not None or self.template_envelope is not None
-        )
         if self.dose_filter_modify_signal != "matched":
-            if envelope_inputs:
+            if self.envelope_filepath is not None:
                 raise ValueError(
-                    "frame_weights and template_envelope are only used with "
+                    "envelope_filepath is only used with "
                     "dose_filter_modify_signal='matched'."
                 )
             return self
 
-        if self.frame_weights is not None and self.template_envelope is not None:
-            raise ValueError(
-                "Set frame_weights or template_envelope, not both: a template "
-                "envelope already holds its frame weights."
-            )
-        if envelope_inputs and not self.apply_dose_weighting:
-            raise ValueError(
-                "frame_weights and template_envelope need apply_dose_weighting=True."
-            )
         if self.crit_exposure_bfactor != -1:
             raise ValueError(
                 "crit_exposure_bfactor is only used by the Grant and Grigorieff "
                 "dose filter; leave it at -1 with dose_filter_modify_signal="
                 "'matched'."
             )
-
-        # Read the envelope now, so a bad file or dose range fails before the
-        # simulation rather than after it.
-        if self.apply_dose_weighting:
-            try:
-                load_template_envelope(
-                    dose_start=self.dose_start,
-                    dose_end=self.dose_end,
-                    frame_weights=self.frame_weights,
-                    template_envelope=self.template_envelope,
-                )
-            except KeyError as err:
+        if not self.apply_dose_weighting:
+            if self.envelope_filepath is not None:
                 raise ValueError(
-                    f"Invalid matched dose filter inputs: the JSON file has no {err} "
-                    "field."
-                ) from err
-            except (OSError, TypeError, ValueError) as err:
-                raise ValueError(f"Invalid matched dose filter inputs: {err}") from err
+                    "envelope_filepath needs apply_dose_weighting=True to be applied."
+                )
+            return self
+        if self.envelope_filepath is None:
+            raise ValueError(
+                f"{MISSING_ENVELOPE_MESSAGE} Set envelope_filepath to its path."
+            )
+
+        # Read the envelope now, so a bad file fails before the simulation rather
+        # than after it.
+        try:
+            load_envelope(self.envelope_filepath)
+        except (OSError, ValueError) as err:
+            raise ValueError(f"Invalid envelope file: {err}") from err
 
         return self
 
@@ -417,8 +385,7 @@ class Simulator(BaseModelTeamTomo):
             dose_end=self.simulator_config.dose_end,
             dose_filter_modify_signal=self.simulator_config.dose_filter_modify_signal,
             dose_filter_critical_bfactor=self.simulator_config.crit_exposure_bfactor,
-            dose_filter_frame_weights=self.simulator_config.frame_weights,
-            dose_filter_template_envelope=self.simulator_config.template_envelope,
+            dose_filter_envelope=self.simulator_config.envelope_filepath,
             apply_dqe=self.simulator_config.apply_dqe,
             mtf_frequencies=mtf_frequencies,
             mtf_amplitudes=mtf_amplitudes,

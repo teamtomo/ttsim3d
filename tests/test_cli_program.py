@@ -18,7 +18,7 @@ def test_cli_help_lists_matched_options():
     """The matched dose filter options are on the simulation program."""
     result = CliRunner().invoke(run_simulation_cli, ["--help"])
     assert result.exit_code == 0
-    for option in ("matched", "--frame-weights", "--template-envelope"):
+    for option in ("matched", "--envelope-filepath"):
         assert option in result.output
 
 
@@ -26,6 +26,7 @@ def test_refilter_cli_help():
     """Asserts the refilter program's help message exits with status code 0."""
     result = CliRunner().invoke(refilter_cli, ["--help"])
     assert result.exit_code == 0
+    assert "--envelope-filepath" in result.output
 
 
 def test_cli_defaults_are_valid():

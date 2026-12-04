@@ -40,7 +40,7 @@ All options for the program can be printed by running:
 ttsim3d-cli --help
 ```
 
-A second program, `ttsim3d-refilter`, applies a matched dose filter to a map that was already simulated (see [Matched template dose filter](#matched-template-dose-filter)).
+A second program, `ttsim3d-refilter`, applies a radial envelope to a map that was already simulated (see [Matched template dose filter](#matched-template-dose-filter)).
 
 <!-- The following are descriptions of each of the options for the program
 
@@ -57,11 +57,10 @@ A second program, `ttsim3d-refilter`, applies a matched dose filter to a map tha
 | `--additional-b-factor`       | float                                 | `0.0`         | Additional B-factor to apply to the atoms in the pdb file. The default is 0.0.
 | `--apply-dose-weighting`      | bool                                  | `True`        | If True, apply dose weighting to the simulation. Default is True.
 | `--crit-exposure-bfactor`     | float                                 | `-1.0`        | B-factor to use in critical exposure calculations. The default is -1 and corresponds to the fitted critical exposure function in Grant and Grigorieff, 2015.
-| `--dose-filter-modify-signal` | Literal["None", "sqrt", "rel_diff", "matched"] | `"None"` | Signal modification to apply to the dose filter. Currently supports 'None', 'sqrt', 'rel_diff' and 'matched'.
+| `--dose-filter-modify-signal` | Literal["None", "sqrt", "rel_diff", "matched"] | `"None"` | Signal modification to apply to the dose filter. Currently supports 'None', 'sqrt', 'rel_diff' and 'matched' (the radial envelope in `--envelope-filepath`).
 | `--dose-start`                | float                                 | `0.0`         | The starting dose in e/A^2.
 | `--dose-end`                  | float                                 | `30.0`        | The ending dose in e/A^2.
-| `--frame-weights`             | str                                   | `None`        | With 'matched': 'default' (the default curve) or the path to a frame weight table JSON.
-| `--template-envelope`         | Path                                  | `None`        | With 'matched': the path to a template envelope JSON. Replaces `--frame-weights` and the dose range.
+| `--envelope-filepath`         | Path                                  | `None`        | Required with 'matched': the path to a radial envelope file (CSV with the header `frequency,envelope`).
 | `--apply-dqe`                 | bool                                  | `True`        | If True, apply a DQE filter to the simulation.
 | `--mtf-reference`             | Path or str                           | `"k2_300kv"`  | Path to the modulation transfer function (MTF) reference star file, or one of the known MTF reference files. Default is 'k2_300kv'.
 | `--device`                   | str                             | `"cpu"`        | The device to use for the simulation (e.g., "cpu" for CPU computation, or "cuda:0" or "0" for GPU computation on the zeroth device). -->
@@ -170,14 +169,29 @@ sim = Simulator.from_yaml("some/path/to/simulation_config.yaml")
 
 By default the simulated map is dose filtered with the Grant & Grigorieff (2015) critical exposure curve, optionally modified by `sqrt` or `rel_diff`.
 When the images are summed with per-frame B-factor weights instead, the template should carry the signal envelope of that sum.
-Setting `dose_filter_modify_signal="matched"` replaces the Grant & Grigorieff filter by that envelope, computed by [`torch_fourier_filter.frame_weights`](https://github.com/teamtomo/teamtomo/tree/main/packages/primitives/torch-fourier-filter).
-The envelope comes from one of:
+Setting `dose_filter_modify_signal="matched"` replaces the Grant & Grigorieff filter by a radial envelope read from a file, given by `envelope_filepath` (`--envelope-filepath` on the command line).
+`dose_start`, `dose_end` and `crit_exposure_bfactor` are not used then.
+[RIPPLE](https://github.com/Lucaslab-Berkeley/RIPPLE) writes the matched template envelope of its frame-weighted sums as such a file, but any radial curve works.
 
-- `frame_weights="default"` (or left unset): the default per-frame B-factor curve over frames of 1 e/A^2 from `dose_start` to `dose_end`;
-- `frame_weights="path/to/frame_weights.json"`: a frame weight table, e.g. refit for a dataset, resampled to the same frames;
-- `template_envelope="path/to/template_envelope.json"`: a complete envelope with its own frame weights and an optional smooth correction. It replaces `frame_weights` and the dose range.
+### Radial envelope file
 
-Exposures are physical (e/A^2), with no voltage factor at 200 kV, and `crit_exposure_bfactor` is not used.
+The file is CSV text: lines starting with `#` are comments (RIPPLE records where the curve came from there), the first other line is the header `frequency,envelope`, and each line after it holds one sample:
+
+```
+# any comments
+frequency,envelope
+0.0,1.0
+0.01,0.9987
+0.02,0.9949
+...
+0.5,0.1203
+```
+
+- `frequency` is the spatial frequency in 1/A, strictly increasing and starting at 0.
+- `envelope` is a non-negative multiplicative amplitude factor (it need not be 1 at frequency 0).
+
+The envelope is evaluated at each Fourier voxel's spatial frequency |k| (in 1/A) by linear interpolation, and its last value is held beyond the last frequency.
+A warning is given if the map's Nyquist frequency, 1/(2 × pixel spacing), is past the last frequency in the file.
 
 ```python
 from ttsim3d.models import SimulatorConfig
@@ -186,9 +200,7 @@ sim_conf = SimulatorConfig(
     voltage=300.0,
     apply_dose_weighting=True,
     dose_filter_modify_signal="matched",
-    frame_weights="default",  # or a frame weight table JSON
-    dose_start=0.0,  # in e-/A^2
-    dose_end=40.0,   # in e-/A^2
+    envelope_filepath="template_envelope.csv",
 )
 ```
 
@@ -196,23 +208,22 @@ or on the command line:
 ```zsh
 ttsim3d-cli --pdb-filepath structure.pdb --mrc-filepath template_matched.mrc \
     --pixel-spacing 1.0 --volume-shape 512 512 512 \
-    --dose-filter-modify-signal matched --frame-weights default --dose-start 0 --dose-end 40
+    --dose-filter-modify-signal matched --envelope-filepath template_envelope.csv
 ```
 
 ### Refiltering an existing map
 
-`ttsim3d-refilter` applies the same envelope to a map simulated without dose weighting, so a template can follow new frame weights without being simulated again.
+`ttsim3d-refilter` applies an envelope to a map simulated without dose weighting, so a template can follow a new envelope without being simulated again.
 The output gets the input's voxel size.
 ```zsh
 ttsim3d-cli --pdb-filepath structure.pdb --mrc-filepath template_nodose.mrc \
     --pixel-spacing 1.0 --volume-shape 512 512 512 --apply-dose-weighting False
 
 ttsim3d-refilter --input-mrc template_nodose.mrc --output-mrc template_matched.mrc \
-    --template-envelope template_envelope.json
-# or: --frame-weights default --dose-start 0 --dose-end 40
+    --envelope-filepath template_envelope.csv
 ```
 
-The same is available in Python as `ttsim3d.envelope.load_template_envelope` and `ttsim3d.envelope.refilter_mrc`.
+The same is available in Python as `ttsim3d.envelope.load_envelope`, `ttsim3d.envelope.apply_envelope` and `ttsim3d.envelope.refilter_mrc`.
 
 ## Included MTF reference files
 

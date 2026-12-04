@@ -48,9 +48,6 @@ dependencies = [
     "pydantic",
     "mmdf",
     "requests",
-    # TODO: pin to the torch-fourier-filter release that contains
-    # teamtomo/teamtomo#203 (torch_fourier_filter.frame_weights), which the
-    # 'matched' dose filter and ttsim3d-refilter need.
     "torch-fourier-filter>=0.2.4",
     "torch-ctf",
     "pydantic",
