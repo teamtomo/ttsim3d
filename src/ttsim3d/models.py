@@ -5,11 +5,18 @@ import pathlib
 from typing import Annotated, Any, Literal, Optional, Union
 
 import torch
-from pydantic import ConfigDict, Field, field_serializer, field_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 from teamtomo_basemodel import BaseModelTeamTomo
 from torch_fourier_filter.mtf import read_mtf
 
+from ttsim3d.envelope import MISSING_ENVELOPE_MESSAGE, load_envelope
 from ttsim3d.mrc_handler import tensor_to_mrc
 from ttsim3d.pdb_handler import load_model, remove_hydrogens
 from ttsim3d.simulate3d import ALLOWED_DOSE_FILTER_MODIFICATIONS, simulate3d
@@ -61,22 +68,30 @@ class SimulatorConfig(BaseModelTeamTomo):
     crit_exposure_bfactor : float
         B-factor to use in critical exposure calculations. The default is -1
         and corresponds to the fitted critical exposure function in Grant and
-        Grigorieff, 2015.
-    dose_filter_modify_signal : Literal["None", "sqrt", "rel_diff"]
+        Grigorieff, 2015. Must stay -1 with 'matched', which does not use it.
+    dose_filter_modify_signal : Literal["None", "sqrt", "rel_diff", "matched"]
         Signal modification to apply to the dose filter. Currently supports
         - 'None': No modification
         - 'sqrt': x' = sqrt(x)
         - 'rel_diff': x' = 1 - (1 - x) / (1 - x)
+        - 'matched': Replace the Grant and Grigorieff filter by the radial
+          envelope read from `envelope_filepath`. `dose_start` and `dose_end`
+          are not used.
     dose_start : float
         The starting dose in e/A^2. The default is 0.0 e/A^2.
     dose_end : float
         The ending dose in e/A^2. The default is 30.0 e/A^2.
+    envelope_filepath : str | None
+        'matched' only, and required there: the path to a radial envelope file,
+        a CSV with the header 'frequency,envelope' (frequency in 1/A), such as
+        the template envelope RIPPLE writes for a frame-weighted sum. See
+        `ttsim3d.envelope.load_envelope`.
     apply_dqe : bool
         If True, apply a DQE filter to the simulation.
     mtf_reference : str
         Path to the modulation transfer function (MTF) reference star file, or
         one of the known MTF reference files in:
-        - 'k2_300kV': The MTF reference for a K2 camera at 300 kV.
+        - 'k2_300kv': The MTF reference for a K2 camera at 300 kV.
     upsampling : int
         The upsampling factor to apply to the simulation. The default is -1 and
         corresponds to automatic calculation of the upsampling factor.
@@ -99,9 +114,10 @@ class SimulatorConfig(BaseModelTeamTomo):
     voltage: Annotated[float, Field(ge=0.0)] = 300.0
     apply_dose_weighting: Annotated[bool, Field(default=True)] = True
     crit_exposure_bfactor: float | int = -1
-    dose_filter_modify_signal: Literal["None", "sqrt", "rel_diff"] = "None"
+    dose_filter_modify_signal: Literal["None", "sqrt", "rel_diff", "matched"] = "None"
     dose_start: Annotated[float, Field(ge=0.0)] = 0.0
     dose_end: Annotated[float, Field(ge=0.0)] = 30.0
+    envelope_filepath: Optional[str] = None
     apply_dqe: bool = True
     mtf_reference: str = "k2_300kv"
     upsampling: int = -1
@@ -116,6 +132,54 @@ class SimulatorConfig(BaseModelTeamTomo):
             e += f"Allowed values are: {ALLOWED_DOSE_FILTER_MODIFICATIONS}"
             raise ValueError(e)
         return v
+
+    @field_validator("envelope_filepath")  # type: ignore[misc]
+    @classmethod
+    def validate_envelope_filepath(cls, v: Optional[str]) -> Optional[str]:
+        """Validate model input `envelope_filepath`."""
+        if v is not None and not os.path.isfile(v):
+            raise ValueError(
+                f"Invalid envelope file: {v}. Please provide the path to a radial "
+                "envelope file."
+            )
+        return v
+
+    @model_validator(mode="after")  # type: ignore[misc]
+    def validate_matched_dose_filter(self) -> "SimulatorConfig":
+        """Validate the inputs of the 'matched' dose filter together."""
+        if self.dose_filter_modify_signal != "matched":
+            if self.envelope_filepath is not None:
+                raise ValueError(
+                    "envelope_filepath is only used with "
+                    "dose_filter_modify_signal='matched'."
+                )
+            return self
+
+        if self.crit_exposure_bfactor != -1:
+            raise ValueError(
+                "crit_exposure_bfactor is only used by the Grant and Grigorieff "
+                "dose filter; leave it at -1 with dose_filter_modify_signal="
+                "'matched'."
+            )
+        if not self.apply_dose_weighting:
+            if self.envelope_filepath is not None:
+                raise ValueError(
+                    "envelope_filepath needs apply_dose_weighting=True to be applied."
+                )
+            return self
+        if self.envelope_filepath is None:
+            raise ValueError(
+                f"{MISSING_ENVELOPE_MESSAGE} Set envelope_filepath to its path."
+            )
+
+        # Read the envelope now, so a bad file fails before the simulation rather
+        # than after it.
+        try:
+            load_envelope(self.envelope_filepath)
+        except (OSError, ValueError) as err:
+            raise ValueError(f"Invalid envelope file: {err}") from err
+
+        return self
 
     @field_validator("mtf_reference")  # type: ignore
     def validate_mtf_reference(cls, v):
@@ -321,6 +385,7 @@ class Simulator(BaseModelTeamTomo):
             dose_end=self.simulator_config.dose_end,
             dose_filter_modify_signal=self.simulator_config.dose_filter_modify_signal,
             dose_filter_critical_bfactor=self.simulator_config.crit_exposure_bfactor,
+            dose_filter_envelope=self.simulator_config.envelope_filepath,
             apply_dqe=self.simulator_config.apply_dqe,
             mtf_frequencies=mtf_frequencies,
             mtf_amplitudes=mtf_amplitudes,

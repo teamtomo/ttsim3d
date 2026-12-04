@@ -1,7 +1,8 @@
 """Simulation of 3D volume and associated helper functions."""
 
+import os
 import warnings
-from typing import Literal, Union
+from typing import Literal, Optional, Union
 
 import einops
 import numpy as np
@@ -11,6 +12,13 @@ from torch_fourier_filter.dose_weight import cumulative_dose_filter_3d
 from torch_fourier_filter.mtf import make_mtf_grid
 
 from ttsim3d.device_handler import calculate_batches, get_device
+from ttsim3d.envelope import (
+    MISSING_ENVELOPE_MESSAGE,
+    RadialEnvelope,
+    as_envelope,
+    envelope_grid_3d,
+    warn_if_below_nyquist,
+)
 from ttsim3d.grid_coords import (
     fourier_rescale_3d_force_size,
     get_atom_voxel_indices,
@@ -24,7 +32,8 @@ from ttsim3d.scattering_potential import (
 BOND_SCALING_FACTOR = 1.043
 PIXEL_OFFSET = 0.5
 MAX_SIZE = 1536
-ALLOWED_DOSE_FILTER_MODIFICATIONS = ["None", "sqrt", "rel_diff"]
+ALLOWED_DOSE_FILTER_MODIFICATIONS = ["None", "sqrt", "rel_diff", "matched"]
+DoseFilterModification = Literal["None", "sqrt", "rel_diff", "matched"]
 MULTI_GPU_WARNING = (
     "Multiple GPU devices were selected, but multi-device execution is not currently "
     "supported by ttsim3d. Defaulting to the first device in the list..."
@@ -57,6 +66,8 @@ def _calculate_lead_term(beam_energy_kev: float, sim_pixel_spacing: float) -> fl
 def _validate_dose_filter_inputs(
     dose_filter_modify_signal: str,
     dose_filter_critical_bfactor: float,
+    dose_filter_envelope: Optional[object] = None,
+    apply_dose_weighting: bool = True,
 ) -> None:
     """Ensure dose filter inputs are valid."""
     if dose_filter_modify_signal not in ALLOWED_DOSE_FILTER_MODIFICATIONS:
@@ -64,6 +75,19 @@ def _validate_dose_filter_inputs(
             f"Invalid dose filter modification method: {dose_filter_modify_signal}. "
             f"Allowed methods are: {ALLOWED_DOSE_FILTER_MODIFICATIONS}"
         )
+
+    if dose_filter_modify_signal != "matched" and dose_filter_envelope is not None:
+        raise ValueError(
+            "A radial envelope is only used by the 'matched' dose filter; got "
+            f"dose_filter_modify_signal='{dose_filter_modify_signal}'."
+        )
+
+    if (
+        dose_filter_modify_signal == "matched"
+        and apply_dose_weighting
+        and dose_filter_envelope is None
+    ):
+        raise ValueError(f"{MISSING_ENVELOPE_MESSAGE} Pass it as dose_filter_envelope.")
 
     if dose_filter_critical_bfactor == -1:
         return
@@ -352,10 +376,11 @@ def calculate_simulation_dose_filter_3d(
     dose_start: float,
     dose_end: float,
     critical_bfactor: float,
-    modify_signal: Literal["None", "sqrt", "rel_diff"],
+    modify_signal: DoseFilterModification,
     rfft: bool = True,
     fftshift: bool = False,
     device: torch.device = None,
+    envelope: Union[RadialEnvelope, str, os.PathLike, None] = None,
 ) -> torch.Tensor:
     """Helper function to calculate a cumulative dose filter for a simulation.
 
@@ -371,24 +396,46 @@ def calculate_simulation_dose_filter_3d(
         The ending dose for the dose filter in units of e-/A^2.
     critical_bfactor : float
         The critical B factor for the dose filter. If -1, the Grant and
-        Grigorieff (2015) critical exposure dose weighting is used.
-    modify_signal : Literal["None", "sqrt", "rel_diff"]
+        Grigorieff (2015) critical exposure dose weighting is used. Not used by
+        'matched'.
+    modify_signal : Literal["None", "sqrt", "rel_diff", "matched"]
         The method to modify the signal after applying the dose filter. Options
-        are "None", "sqrt", and "rel_diff".
+        are "None", "sqrt", "rel_diff" and "matched".
         - 'None': No modification is applied.'
         - 'sqrt': The square root of the filter is applied.
         - 'rel_diff': Filter becomes 1 - (1 - filter) / (1 + filter).
+        - 'matched': Instead of the Grant and Grigorieff filter, the radial
+          envelope `envelope`. The dose range is not used.
     rfft : bool
         If True, the filter is returned in rfft format. Default is True.
     fftshift : bool
         If True, the filter is fftshifted. Default is False.
     device : torch.device
         The device to use for the calculation. Default is None.
+    envelope : RadialEnvelope | str | os.PathLike | None
+        'matched' only, and required there: the radial envelope, or the path to a
+        radial envelope file (see `ttsim3d.envelope.load_envelope`). It is not
+        checked against this grid's Nyquist frequency, since the simulation
+        evaluates it on an upsampled grid; `simulate3d` checks it against the
+        output voxel size.
 
     Returns
     -------
     torch.Tensor
     """
+    if modify_signal == "matched":
+        if envelope is None:
+            raise ValueError(f"{MISSING_ENVELOPE_MESSAGE} Pass it as envelope.")
+        return envelope_grid_3d(
+            as_envelope(envelope),
+            (int(shape[0]), int(shape[1]), int(shape[2])),
+            pixel_spacing,
+            rfft=rfft,
+            fftshift=fftshift,
+            device=device,
+            check_nyquist=False,
+        )
+
     dose_filter = cumulative_dose_filter_3d(
         volume_shape=shape,
         pixel_size=pixel_spacing,
@@ -422,11 +469,12 @@ def apply_simulation_filters(
     apply_dose_weighting: bool,
     dose_start: float,
     dose_end: float,
-    dose_filter_modify_signal: Literal["None", "sqrt", "rel_diff"],
+    dose_filter_modify_signal: DoseFilterModification,
     dose_filter_critical_bfactor: float,
     apply_dqe: bool,
     mtf_frequencies: torch.Tensor,
     mtf_amplitudes: torch.Tensor,
+    dose_filter_envelope: Union[RadialEnvelope, str, os.PathLike, None] = None,
 ) -> torch.Tensor:
     """Apply filters to the simulated volume.
 
@@ -452,9 +500,10 @@ def apply_simulation_filters(
         The starting dose for the dose weighting filter in units of e-/A^2.
     dose_end : float
         The ending dose for the dose weighting filter in units of e-/A^2.
-    dose_filter_modify_signal : Literal["None", "sqrt", "rel_diff"]
+    dose_filter_modify_signal : Literal["None", "sqrt", "rel_diff", "matched"]
         The method to modify the signal after applying the dose filter. Options
-        are "None", "sqrt", and "rel_diff".
+        are "None", "sqrt", "rel_diff" and "matched" (see
+        `calculate_simulation_dose_filter_3d`).
     dose_filter_critical_bfactor : float
         The critical B factor for the dose filter. If -1, the Grant and
         Grigorieff (2015) critical exposure dose weighting is used.
@@ -467,6 +516,9 @@ def apply_simulation_filters(
     mtf_amplitudes : torch.Tensor
         The amplitudes for the modulation transfer function (MTF) filter at the
         corresponding frequencies.
+    dose_filter_envelope : RadialEnvelope | str | os.PathLike | None
+        'matched' only, and required there: the radial envelope, or the path to a
+        radial envelope file.
 
     Returns
     -------
@@ -491,6 +543,7 @@ def apply_simulation_filters(
             rfft=True,
             fftshift=False,
             device=device,
+            envelope=dose_filter_envelope,
         )
 
         upsampled_volume_rfft *= dose_filter
@@ -540,13 +593,14 @@ def simulate3d(
     apply_dose_weighting: bool = True,
     dose_start: float = 0.0,
     dose_end: float = 30.0,
-    dose_filter_modify_signal: Literal["None", "sqrt", "rel_diff"] = "None",
+    dose_filter_modify_signal: DoseFilterModification = "None",
     dose_filter_critical_bfactor: float = -1,
     apply_dqe: bool = False,
     mtf_frequencies: torch.Tensor = None,
     mtf_amplitudes: torch.Tensor = None,
     device: Union[int, str, list[int], list[str]] = "cuda:0",
     atom_batch_size: int = 16384,  # 2^14
+    dose_filter_envelope: Union[RadialEnvelope, str, os.PathLike, None] = None,
 ) -> torch.Tensor:
     """Simulate 3D electron scattering volume with requested parameters.
 
@@ -579,13 +633,17 @@ def simulate3d(
         Default is 30.0.
     dose_filter_modify_signal : str
         The method to modify the signal after applying the dose filter. Options
-        are "None", "sqrt", and "rel_diff". Default is "None".
+        are "None", "sqrt", "rel_diff" and "matched". Default is "None".
         - 'None': No modification is applied.
         - 'sqrt': The square root of the filter is applied.
         - 'rel_diff': Filter becomes 1 - (1 - filter) / (1 + filter).
+        - 'matched': Instead of the Grant and Grigorieff filter, the radial
+          envelope `dose_filter_envelope`. 'dose_start' and 'dose_end' are not
+          used.
     dose_filter_critical_bfactor : float
         The critical B factor for the dose filter. Default is -1, which uses
-        the Grant and Grigorieff (2015) critical exposure dose weighting.
+        the Grant and Grigorieff (2015) critical exposure dose weighting. Not
+        used by 'matched'.
     apply_dqe : bool
         If True, apply the detective quantum efficiency (DQE) filter to the
         simulation. If True, both 'mtf_frequencies' and 'mtf_amplitudes' must
@@ -607,6 +665,11 @@ def simulate3d(
         The number of atoms to process (simulate the scattering potentials of) at a
         single time. This is partially controls the memory usage. If -1, the batch size
         calculated automatically. Default is 16384 (2^14).
+    dose_filter_envelope : RadialEnvelope | str | os.PathLike | None
+        'matched' only, and required there: the radial envelope, or the path to a
+        radial envelope file (see `ttsim3d.envelope.load_envelope`), e.g. the
+        template envelope RIPPLE writes. A warning is given if it stops short of
+        the Nyquist frequency of 'sim_pixel_spacing'.
 
     Returns
     -------
@@ -632,9 +695,23 @@ def simulate3d(
 
     # Validate portions of the input before continuing
     _validate_dose_filter_inputs(
-        dose_filter_modify_signal, dose_filter_critical_bfactor
+        dose_filter_modify_signal,
+        dose_filter_critical_bfactor,
+        dose_filter_envelope,
+        apply_dose_weighting,
     )
     _validate_dqe_filter_inputs(apply_dqe, mtf_frequencies, mtf_amplitudes)
+
+    # Read the envelope before simulating and check it against the output voxel
+    # size: it is applied on the upsampled grid, but only frequencies up to the
+    # output's Nyquist survive the Fourier crop
+    if (
+        apply_dose_weighting
+        and dose_filter_modify_signal == "matched"
+        and dose_filter_envelope is not None
+    ):
+        dose_filter_envelope = as_envelope(dose_filter_envelope)
+        warn_if_below_nyquist(dose_filter_envelope, sim_pixel_spacing)
 
     # Calculate the atom-wise scattering potentials
     lead_term = _calculate_lead_term(beam_energy_kev, sim_pixel_spacing)
@@ -704,6 +781,7 @@ def simulate3d(
         apply_dqe=apply_dqe,
         mtf_frequencies=mtf_frequencies,
         mtf_amplitudes=mtf_amplitudes,
+        dose_filter_envelope=dose_filter_envelope,
     )
 
     return final_volume

@@ -1,6 +1,6 @@
 """Simple run script."""
 
-from typing import Union
+from typing import Optional, Union
 
 import click
 
@@ -84,11 +84,13 @@ from ttsim3d.models import Simulator, SimulatorConfig
 )
 @click.option(
     "--dose-filter-modify-signal",
-    type=click.Choice(["None", "sqrt", "rel_diff"]),
+    type=click.Choice(["None", "sqrt", "rel_diff", "matched"]),
     default="None",
     help=(
         "Signal modification to apply to the dose filter. Currently supports "
-        "'None', 'sqrt', and 'rel_diff'."
+        "'None', 'sqrt', 'rel_diff' and 'matched'. 'matched' replaces the Grant "
+        "and Grigorieff filter by the radial envelope in --envelope-filepath; "
+        "--dose-start and --dose-end are then not used."
     ),
 )
 @click.option(
@@ -104,6 +106,17 @@ from ttsim3d.models import Simulator, SimulatorConfig
     help="The ending dose in e/A^2. Default is 30.0.",
 )
 @click.option(
+    "--envelope-filepath",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help=(
+        "Required with --dose-filter-modify-signal matched: a radial envelope "
+        "file, i.e. a CSV with the header 'frequency,envelope' (frequency in 1/A, "
+        "from 0) and '#' comment lines, such as the template envelope RIPPLE "
+        "writes. It is linearly interpolated at each voxel's spatial frequency."
+    ),
+)
+@click.option(
     "--apply-dqe",
     is_flag=True,
     help="If True, apply a DQE filter to the simulation.",
@@ -111,11 +124,11 @@ from ttsim3d.models import Simulator, SimulatorConfig
 @click.option(
     "--mtf-reference",
     type=str,
-    default="k2_300kV",
+    default="k2_300kv",
     help=(
         "Path to the modulation transfer function (MTF) reference star "
         "file, or one of the known MTF reference files. "
-        "Default is 'k2_300kV'."
+        "Default is 'k2_300kv'."
     ),
 )
 @click.option(
@@ -152,6 +165,7 @@ def run_simulation_cli(
     dose_filter_modify_signal: str,
     dose_start: float,
     dose_end: float,
+    envelope_filepath: Optional[str],
     apply_dqe: bool,
     mtf_reference: str,
     device: Union[int, list[int], str, list[str]],
@@ -165,6 +179,7 @@ def run_simulation_cli(
         dose_filter_modify_signal=dose_filter_modify_signal,
         dose_start=dose_start,
         dose_end=dose_end,
+        envelope_filepath=envelope_filepath,
         apply_dqe=apply_dqe,
         mtf_reference=mtf_reference,
         upsampling=upsampling,

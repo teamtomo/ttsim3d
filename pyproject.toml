@@ -83,6 +83,7 @@ repository = "https://github.com/jdickerson95/ttsim3d"
 # same as console_scripts entry point
 [project.scripts]
 ttsim3d-cli = "programs.run_ttsim3d:run_simulation_cli"
+ttsim3d-refilter = "programs.run_refilter:refilter_cli"
 
 # [project.entry-points."some.group"]
 # tomatoes = "ttsim3d:main_tomatoes"
