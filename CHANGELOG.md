@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- The scattering potential now includes the relativistic electron mass, and the empirical factor 1.043 is replaced by 1.0 (isolated atoms). Volumes are 1.146 / 1.334 / 1.522 times stronger at 100 / 200 / 300 kV; their shape does not change
+
 ## [v0.4.0] -- 17 June 2025
 
 ### Modified

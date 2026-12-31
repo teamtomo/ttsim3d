@@ -6,7 +6,10 @@ from typing import Literal, Union
 import einops
 import numpy as np
 import torch
-from torch_ctf import calculate_relativistic_electron_wavelength
+from torch_ctf import (
+    calculate_relativistic_electron_wavelength,
+    calculate_relativistic_gamma,
+)
 from torch_fourier_filter.dose_weight import cumulative_dose_filter_3d
 from torch_fourier_filter.mtf import make_mtf_grid
 
@@ -21,7 +24,10 @@ from ttsim3d.scattering_potential import (
     get_scattering_potential_of_voxel_batch,
 )
 
-BOND_SCALING_FACTOR = 1.043
+# Multiplies the isolated-atom scattering factors. 1.0 is the potential of isolated,
+# neutral atoms. The former value of 1.043 matched a carbon film at 300 kV only because
+# the relativistic mass (1.587 at 300 kV) was missing from the lead term.
+BOND_SCALING_FACTOR = 1.0
 PIXEL_OFFSET = 0.5
 MAX_SIZE = 1536
 ALLOWED_DOSE_FILTER_MODIFICATIONS = ["None", "sqrt", "rel_diff"]
@@ -33,6 +39,13 @@ MULTI_GPU_WARNING = (
 
 def _calculate_lead_term(beam_energy_kev: float, sim_pixel_spacing: float) -> float:
     """Calculate the lead term for the scattering potential.
+
+    The volume holds the phase shift (radians) that each voxel adds to the electron
+    wave, so that summing it along the beam gives the projected phase. For a projected
+    potential V that phase is ``2 * pi * m * e * wavelength / h**2 * V`` with the
+    relativistic mass ``m = gamma * m0``. The tabulated scattering factors f_e are for
+    the rest mass m0, so in terms of f_e the phase integral of one atom is
+    ``gamma * wavelength * f_e(0)`` (radians * Angstrom^2).
 
     Parameters
     ----------
@@ -49,7 +62,10 @@ def _calculate_lead_term(beam_energy_kev: float, sim_pixel_spacing: float) -> fl
     beam_energy_ev = beam_energy_kev * 1000
     wavelength_m = calculate_relativistic_electron_wavelength(beam_energy_ev)
     wavelength_A = wavelength_m * 1e10
-    lead_term = BOND_SCALING_FACTOR * wavelength_A / 8.0 / (sim_pixel_spacing**2)
+    gamma = calculate_relativistic_gamma(beam_energy_ev)
+    lead_term = (
+        BOND_SCALING_FACTOR * gamma * wavelength_A / 8.0 / (sim_pixel_spacing**2)
+    )
 
     return float(lead_term)
 

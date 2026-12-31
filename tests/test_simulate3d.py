@@ -3,14 +3,57 @@
 import pytest
 import torch
 
-from ttsim3d.simulate3d import _validate_dose_filter_inputs, _validate_dqe_filter_inputs
+from ttsim3d.scattering_potential import get_a_param
+from ttsim3d.simulate3d import (
+    _calculate_lead_term,
+    _validate_dose_filter_inputs,
+    _validate_dqe_filter_inputs,
+    simulate3d,
+)
+
+# Interaction constant 2 * pi * m * e * wavelength / h**2 with the relativistic mass,
+# in radians per volt and nanometre (e.g. 0.00653 at 300 kV).
+INTERACTION_CONSTANT = {100.0: 9.244e-3, 200.0: 7.288e-3, 300.0: 6.526e-3}
+# h**2 / (2 * pi * m0 * e) in V * Angstrom^2: potential integral = this * f_e(0)
+VOLT_PER_SCATTERING_LENGTH = 47.878
 
 
 ##################################
 ### Tests for helper functions ###
 ##################################
-def test_calculate_lead_term():
-    pass
+@pytest.mark.parametrize("beam_energy_kev", [100.0, 200.0, 300.0])
+def test_calculate_lead_term(beam_energy_kev):
+    """The lead term follows the interaction constant with the relativistic mass."""
+    pixel_size = 1.3
+    # the three erf differences of one Gaussian add up to 2**3 over all voxels
+    phase_integral = _calculate_lead_term(beam_energy_kev, pixel_size) * 8
+    phase_integral *= pixel_size**2  # radians * Angstrom^2 for f_e(0) = 1 Angstrom
+
+    expected = INTERACTION_CONSTANT[beam_energy_kev] / 10 * VOLT_PER_SCATTERING_LENGTH
+
+    assert phase_integral == pytest.approx(expected, rel=2e-3)
+
+
+@pytest.mark.parametrize("element", ["C", "O", "P"])
+@pytest.mark.parametrize("pixel_size", [0.5, 1.0])
+def test_phase_integral_of_one_atom(element, pixel_size):
+    """A simulated atom has the phase integral of its scattering factor at k = 0."""
+    volume = simulate3d(
+        atom_positions_zyx=torch.zeros((1, 3)),
+        atom_ids=[element],
+        atom_b_factors=torch.tensor([20.0]),
+        beam_energy_kev=300.0,
+        sim_pixel_spacing=pixel_size,
+        sim_volume_shape=(64, 64, 64),
+        requested_upsampling=1,
+        apply_dose_weighting=False,
+        device="cpu",
+    )
+
+    f_e0 = float(get_a_param([element]).sum())
+    expected = INTERACTION_CONSTANT[300.0] / 10 * VOLT_PER_SCATTERING_LENGTH * f_e0
+
+    assert float(volume.sum()) * pixel_size**2 == pytest.approx(expected, rel=0.02)
 
 
 def test_validate_dose_filter_inputs():
