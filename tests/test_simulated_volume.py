@@ -26,6 +26,10 @@ DQE_STARFILE_FILEPATH = (
 )
 
 
+# The reference was simulated without the relativistic electron mass and with a bond
+# scaling of 1.043: its scale at 300 kV is lower by this factor, its shape is the same.
+REFERENCE_SCALE = 1.5871 / 1.043
+
 # Temporary paths
 this_path = Path(__file__).resolve()
 this_dir = this_path.parent
@@ -151,4 +155,4 @@ def test_simulate3d():
         mrcfile.open(mrc_filepath) as ref_mrc,
     ):
         assert simulated_volume.shape == ref_mrc.data.shape
-        assert np.allclose(simulated_volume, ref_mrc.data, atol=1e-3)
+        assert np.allclose(simulated_volume, ref_mrc.data * REFERENCE_SCALE, atol=1e-3)
