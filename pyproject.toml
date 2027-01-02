@@ -38,32 +38,21 @@ classifiers = [
 # add your package dependencies here
 dependencies = [
     "click",
-    "mmdf",
+    "mmdf>=0.7.0",
     "mrcfile",
     "numpy",
     "pydantic>=2",
     "pyyaml",
-    "teamtomo-basemodel>=0.6",
+    "teamtomo-basemodel>=0.7.0",
     "torch",
-    "torch-calculate-electrostatic-potential>=0.6.1",
-    "torch-fourier-filter>=0.6.1",
-    "torch-fourier-rescale>=0.6.1",
-    # 0.6.1 orders bonded neighbours by atomic number, matching the Peng tables
-    "torch-structure-manipulation>=0.6.1",
+    "torch-calculate-electrostatic-potential>=0.7.0",
+    "torch-fourier-filter>=0.7.0",
+    "torch-fourier-rescale>=0.7.0",
+    "torch-structure-manipulation>=0.7.0",
 ]
 
 [tool.hatch.metadata]
 allow-direct-references = true
-
-# TODO(before release): remove once torch-calculate-electrostatic-potential,
-# torch-fourier-filter, torch-fourier-rescale, and torch-structure-manipulation
-# v0.6.1 are published (GridConfig.from_fft_centered, bundled MTF references,
-# odd-size centering fix, bonded-environment key order), then regenerate uv.lock.
-# Local development against the upstream branches.
-[tool.uv.sources]
-torch-calculate-electrostatic-potential = { path = "../teamtomo-worktrees/tcep-fft-centered-grid/packages/primitives/torch-calculate-electrostatic-potential", editable = true }
-torch-fourier-filter = { path = "../teamtomo-worktrees/fourier-filter-mtf-registry/packages/primitives/torch-fourier-filter", editable = true }
-torch-fourier-rescale = { path = "../teamtomo-worktrees/fourier-rescale-odd-centering/packages/primitives/torch-fourier-rescale", editable = true }
 
 # https://peps.python.org/pep-0621/#dependencies-optional-dependencies
 # "extras" (e.g. for `pip install .[test]`)

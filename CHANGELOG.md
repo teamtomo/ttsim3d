@@ -2,7 +2,7 @@
 
 ## [v0.5.0] -- Unreleased
 
-Breaking release. The simulation is now built on the teamtomo v0.6 primitives
+Breaking release. The simulation is now built on the teamtomo v0.7 primitives
 (`torch-calculate-electrostatic-potential`, `torch-structure-manipulation`,
 `torch-fourier-rescale`, `torch-fourier-filter`). ttsim3d's own scattering
 potential, grid, batching, and PDB code was removed. See the
