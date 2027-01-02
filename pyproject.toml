@@ -49,15 +49,17 @@ dependencies = [
     "torch-calculate-electrostatic-potential>=0.6.1",
     "torch-fourier-filter>=0.6.1",
     "torch-fourier-rescale>=0.6.1",
-    "torch-structure-manipulation>=0.6",
+    # 0.6.1 orders bonded neighbours by atomic number, matching the Peng tables
+    "torch-structure-manipulation>=0.6.1",
 ]
 
 [tool.hatch.metadata]
 allow-direct-references = true
 
 # TODO(before release): remove once torch-calculate-electrostatic-potential,
-# torch-fourier-filter, and torch-fourier-rescale v0.6.1 are published
-# (GridConfig.from_fft_centered, bundled MTF references, odd-size centering fix).
+# torch-fourier-filter, torch-fourier-rescale, and torch-structure-manipulation
+# v0.6.1 are published (GridConfig.from_fft_centered, bundled MTF references,
+# odd-size centering fix, bonded-environment key order), then regenerate uv.lock.
 # Local development against the upstream branches.
 [tool.uv.sources]
 torch-calculate-electrostatic-potential = { path = "../teamtomo-worktrees/tcep-fft-centered-grid/packages/primitives/torch-calculate-electrostatic-potential", editable = true }
@@ -142,7 +144,11 @@ pretty = true
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = ["tests"]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # mrcfile <= 1.5.4 sets ndarray.dtype when reading headers (deprecated in numpy 2.5)
+    "ignore:Setting the dtype on a NumPy array has been deprecated:DeprecationWarning:numpy",
+]
 
 # https://coverage.readthedocs.io/
 [tool.coverage.report]

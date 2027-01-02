@@ -17,7 +17,9 @@ potential, grid, batching, and PDB code was removed. See the
   and new volumes have a correlation of 0.99994.
 - **B-factors are no longer multiplied by 0.25.** They enter as the standard
   Debye–Waller factor, so volumes are blurrier for the same model B-factors. Use
-  `structure.b_factor_scale = 0.25` to approximate the old sharpness.
+  `structure.b_factor_scale = 0.25` to approximate the old sharpness, and
+  multiply an old `additional_b_factor` by 0.25 as well, since 0.4 quartered it
+  too.
 - **Larger per-atom neighbourhood.** The cisTEM-sized neighborhood
   (about 1–2 Å) truncated the Gaussian tails. The radius now follows the widest
   Gaussian present (about 4–5 Å for typical B-factors), which costs roughly
@@ -65,6 +67,8 @@ potential, grid, batching, and PDB code was removed. See the
 - `device` accepts a single device (`"cpu"`, `"cuda:0"`, or a `torch.device`).
   Integer and list forms and the host-memory-based automatic batching were
   removed.
+- No detector MTF is applied unless one is named (`mtf=...` or `--mtf`); 0.4's
+  `SimulatorConfig` applied `k2_300kV` by default.
 - Detector MTF files moved to `torch-fourier-filter` (names are now lowercase
   file names, e.g. `k3_standard_300kv_fl2`, and case-insensitive).
 - CLI options were renamed: `--structure`, `-o/--output`, `--mtf`,
