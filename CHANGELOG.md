@@ -26,6 +26,9 @@ potential, grid, batching, and PDB code was removed. See the
   2–3× more compute (a full 60S subunit at 0.95 Å, 400³, takes 16 s instead of 6 s on
   CPU).
 - **Occupancies weight atoms.**
+- **Dose-filtered volumes keep their mean.** The dose filter is now the mean
+  exposure filter over `[start, end]`: 1 at zero frequency (previously 0), and
+  larger by a factor `end / (end - start)` when `start > 0`.
 - **Scattering factors for Fr–U are correct.** The previous table had
   column-shifted entries for the heavy actinides.
 
@@ -74,11 +77,6 @@ potential, grid, batching, and PDB code was removed. See the
 - CLI options were renamed: `--structure`, `-o/--output`, `--mtf`,
   `--dose-filter/--no-dose-filter`, and so on.
 - Requires Python >= 3.12.
-
-### Known issues
-
-- The dose filter from `torch-fourier-filter` is 0 at zero frequency, so
-  dose-filtered volumes have zero mean, as in previous releases.
 
 ## [v0.4.0] -- 17 June 2025
 

@@ -58,10 +58,9 @@ def dose_filter_3d(
 
     Notes
     -----
-    ``torch_fourier_filter.dose_weight.cumulative_dose_filter_3d`` (v0.6) is 0
-    at zero frequency, so a dose-filtered volume has zero mean (as in previous
-    ttsim3d releases). The physical limit there is
-    ``(dose_end - dose_start) / dose_end``.
+    The filter is the mean of the exposure filters between ``dose_start`` and
+    ``dose_end``. It is 1 at zero frequency, so filtering preserves the mean of
+    a volume.
     """
     if dose_start < 0:
         raise ValueError(f"dose_start must be non-negative, got {dose_start}")
