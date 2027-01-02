@@ -73,7 +73,7 @@ potential, grid, batching, and PDB code was removed. See the
   file names, e.g. `k3_standard_300kv_fl2`, and case-insensitive).
 - CLI options were renamed: `--structure`, `-o/--output`, `--mtf`,
   `--dose-filter/--no-dose-filter`, and so on.
-- Requires Python >= 3.11.
+- Requires Python >= 3.12.
 
 ### Known issues
 
